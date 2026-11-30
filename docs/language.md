@@ -1719,7 +1719,7 @@ rn:1 $id $title $project
 
 ## Variables
 
-Definitions give names to values, computations, conditions, and whole queries. They all go at the start, before the base table, and the query after them can use what they define. An application that embeds Querydown can also supply definitions of its own ahead of each query.
+Definitions give names to values, computations, conditions, and whole queries. They all go at the start, before the base table, and the query after them can use what they define. Most of them can come in [any order](#order-of-definitions). An application that embeds Querydown can also supply definitions of its own ahead of each query.
 
 ### User-defined constants
 
@@ -1733,7 +1733,8 @@ A constant names a value, which you can then use as `@name` anywhere in the quer
 ```
 
 A constant is defined with `@name = expr`. Its value is **inlined** into the generated SQL wherever
-you refer to it. A constant's definition can refer to constants defined before it.
+you refer to it. A constant's definition can refer to other constants, whether they're defined
+before it or [after it](#order-of-definitions).
 
 A constant stands for its value, so a value with a special meaning keeps that meaning when it
 arrives through a constant:
@@ -1768,6 +1769,9 @@ A constant can hold the result of a query that produces a single value. Write th
 ```
 
 The query is inlined as a scalar subquery (`(SELECT … )`) wherever you refer to the constant.
+
+The query within `#( )` doesn't see the definitions outside it. If it needs one, define it again
+within the `#( )`: see [queries in definitions](#queries-in-definitions).
 
 ### Computed columns
 
@@ -1867,7 +1871,8 @@ A function can take several parameters, separated by spaces.
 
 A function's body can begin with local assignments (`@name = expr`), which name intermediate
 values for the final expression to use. Each one can refer to the function's parameters and to the
-assignments before it.
+assignments before it. Unlike the definitions before the base table, these are read in order: see
+[names within a function](#names-within-a-function).
 
 > Count the users of each generation
 
@@ -2022,6 +2027,134 @@ defined with `#name = #( query )`.
 - As with the result of a [pipeline](#pipeline-of-multiple-queries) stage, those columns have no
   relationships, and only the dates, datetimes, and durations among them keep their types.
 - A user-defined table compiles to a common table expression (CTE).
+- The query within `#( )` doesn't see the definitions outside it, apart from the user-defined tables
+  before it: see [queries in definitions](#queries-in-definitions).
+
+### Order of definitions
+
+Apart from [user-defined tables](#user-defined-tables), definitions can come in any order. A
+constant, function, computed column, or custom comparison can use one that's defined after it.
+
+> Show each user, along with whether they are old enough to buy alcohol
+
+```qd
+#users.can_purchase_alcohol = age:>=21
+#users.age = birth_date|age|years|floor
+#users $* $can_purchase_alcohol
+```
+
+Here `can_purchase_alcohol` uses the `age` computed column, which is defined after it. The query
+means the same with the definitions the other way around, as they are in the
+[computed columns](#computed-columns) example.
+
+A user-defined table is the exception: it can use only the user-defined tables before it, as its
+base table.
+
+> Attempt to count the issues of each project, using a user-defined table that's defined later
+
+```qd error
+#busy_projects = #( #project_issues issue_count:>=10 $project )
+#project_issues = #( #issues $project \g $%count -> issue_count )
+#busy_projects $*
+```
+
+### Defining a name again
+
+When a name is defined more than once, the last definition is the one that counts, everywhere in the
+query: even in the definitions written before it.
+
+> Find issues created within the past month
+
+```qd
+@cutoff = 1w
+@recent = created_at:<@cutoff
+@cutoff = 1m
+#issues @recent
+```
+
+Here `@recent` uses the second definition of `@cutoff`, `1m`, even though it's written between the
+two.
+
+The same goes for functions, computed columns, and custom comparisons, including a table's
+[default text search](#configuring-the-default-text-search). An application that supplies
+definitions [ahead of each query](./setup/rust.md#supply-definitions-for-your-users) puts them before
+yours, so a definition of yours replaces the application's definition of the same name.
+
+Because the last definition replaces the others, a definition can't build on an earlier one of the
+same name. It would be defined in terms of itself, which is an error:
+
+> Attempt to show 10 more than a constant, by defining the constant again
+
+```qd error
+@n = 10
+@n = @n + 10
+#issues $@n
+```
+
+Give the new value a name of its own instead, such as `@m = @n + 10`.
+
+### Names that don't clash
+
+Each kind of definition has names of its own.
+
+- A constant (`@name`) and a function (`@@name`) can have the same name.
+- A computed column or a custom comparison belongs to its table, so `#issues.size` and
+  `#projects.size` are two separate definitions.
+- A computed column and a custom comparison of the same table can have the same name. The custom
+  comparison is used on the left-hand side of a comparison (`size:big`), and the computed column
+  everywhere else (`$size`).
+
+A definition never takes the place of something built in, and isn't reported as an error when it
+would. It's just ignored:
+
+- A function named like a [built-in function](./functions.md) is ignored in favor of the built-in
+  one.
+- A computed column or custom comparison named like a real column of its table is ignored in favor
+  of the real column.
+
+### Names within a function
+
+Within a [function](#user-defined-functions), the names are read in order, as in most programming
+languages.
+
+- A parameter or a [local assignment](#function-containing-an-assignment) named like a constant hides
+  the constant, within the function. Outside the function, the name still refers to the constant.
+- Each local assignment sees the parameters and the assignments before it, but not those after it.
+- A local assignment can reuse the name of a parameter or of an earlier assignment, and then
+  replaces it for the assignments after it. So it can build on the value it replaces:
+
+> Show each issue's id, doubled and then squared
+
+```qd
+@@double_and_square = @x =>
+  @x = @x * 2
+  @x * @x
+#issues $id|double_and_square
+```
+
+### Queries in definitions
+
+A query written within `#( )`, whether for a
+[constant](#defining-a-constant-using-the-result-of-a-query) or for a
+[user-defined table](#user-defined-tables), doesn't see the constants, functions, computed columns,
+or custom comparisons outside it. (A user-defined table's query can still use the user-defined tables
+before it as its base table.) If the query needs a definition, write it again, at the start of the
+query within the `#( )`:
+
+> Find the issues that user 1234 created before they first commented
+
+```qd
+@user_id = 1234
+@first_comment = #(
+  @user_id = 1234
+  #comments user:@user_id $created_at%min
+)
+#issues author:@user_id created_at:<@first_comment
+```
+
+This also applies to the definitions that an application supplies
+[ahead of each query](./setup/rust.md#supply-definitions-for-your-users): a query within `#( )`
+doesn't see them.
 
 ## Annotations
 

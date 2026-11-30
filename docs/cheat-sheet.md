@@ -123,7 +123,7 @@ Flags follow a backslash, and several can be combined, as in `\sd2`.
 
 ## Definitions
 
-Definitions go before the base table.
+Definitions go before the base table, in [any order](./language.md#order-of-definitions) (apart from user-defined tables). When a name is [defined again](./language.md#defining-a-name-again), the last definition counts.
 
 | Code | Meaning |
 | -- | -- |
