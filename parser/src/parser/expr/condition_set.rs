@@ -1,4 +1,4 @@
-use chumsky::prelude::*;
+use chumsky::{prelude::*, text::Char};
 
 use crate::ast::*;
 use crate::highlight::TokenKind;
@@ -10,15 +10,16 @@ use super::path::path_to_one;
 /// Characters that, when one immediately follows a bare word, mean the word is the start of a larger
 /// expression (a path, pipe, aggregate, arithmetic operator, or comparison operator) or part of a
 /// longer identifier — rather than a standalone search term. All comparison operators begin with
-/// `:`, and the range operator begins with `.`, so the leading character of each suffices. The
-/// underscore is included because a bare search word is strictly alphanumeric, so an underscore marks
-/// a longer (non-search) identifier.
-const OPERAND_CONTINUATION_CHARS: &str = "._|%*/+-:";
+/// `:`, and the range operator begins with `.` (or with `<`, when the range excludes its lower
+/// bound, as in `a<..5:x`), so the leading character of each suffices. The underscore is included
+/// because a bare search word is strictly alphanumeric, so an underscore marks a longer (non-search)
+/// identifier.
+const OPERAND_CONTINUATION_CHARS: &str = "._|%*/+-:<";
 
 /// Like [`OPERAND_CONTINUATION_CHARS`], but also treats the comma "OR" shorthand as a continuation.
 /// A condition-set _entry_ defers a comma run to the comma operator (see [`condition_entry`]), so a
 /// bare word immediately followed by a comma is not consumed here as a lone search term.
-const ENTRY_CONTINUATION_CHARS: &str = "._|%*/+-:,";
+const ENTRY_CONTINUATION_CHARS: &str = "._|%*/+-:<,";
 
 /// Parses a boolean condition set (`{ ... }` for `AND`, `[ ... ]` for `OR`). Its entries may be bare
 /// **default text search** terms (see [`condition_entry`]).
@@ -134,7 +135,12 @@ fn bare_word<'src>(continuation_chars: &'static str) -> impl Psr<'src, String> {
     // but the head of a larger expression. Unlike the `continuation` check, this deliberately does
     // not allow padding before the brace: a *spaced* brace (`issue {...}`) keeps the word standalone.
     let scoped_comparison_brace = one_of([CONDITION_SET_AND_BRACE_L, CONDITION_SET_OR_BRACE_L]);
-    word.then_ignore(pad().then(continuation).not())
+    // The word must be the whole of the name it's in. A name can hold characters that a bare word
+    // can't (an underscore, or a letter beyond ASCII), and such a name isn't a bare word: `café` is
+    // the one name, never the word `caf` followed by the name `é`.
+    let rest_of_name = any().filter(|c: &char| c.is_ident_continue());
+    word.then_ignore(rest_of_name.not())
+        .then_ignore(pad().then(continuation).not())
         .then_ignore(scoped_comparison_brace.not())
 }
 
@@ -162,4 +168,69 @@ fn specific_condition_set<'src>(
             conjunction,
             entries,
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use chumsky::prelude::*;
+
+    use crate::ast::*;
+    use crate::parser::expr::expr;
+
+    use super::condition_set;
+
+    fn entries(source: &str) -> Vec<ExprKind> {
+        let set = condition_set(expr())
+            .then_ignore(end())
+            .parse(source)
+            .into_result()
+            .unwrap_or_else(|errors| panic!("{source:?} should parse: {errors:?}"));
+        set.entries.into_iter().map(|entry| entry.kind).collect()
+    }
+
+    fn column(name: &str) -> ExprKind {
+        ExprKind::Path(vec![PathPartKind::Column(name.to_string()).into()])
+    }
+
+    #[test]
+    fn a_bare_word_is_the_whole_of_its_name() {
+        // A word of ASCII letters and digits is a search term.
+        assert_eq!(
+            entries("{cafe}"),
+            vec![ExprKind::String("cafe".to_string())]
+        );
+        // A name that holds anything else is a column reference, and is never split into a search
+        // term and the rest of the name.
+        assert_eq!(entries("{café}"), vec![column("café")]);
+        assert_eq!(entries("{caféteria}"), vec![column("caféteria")]);
+        assert_eq!(entries("{is_open}"), vec![column("is_open")]);
+        assert_eq!(
+            entries("{!café}"),
+            vec![ExprKind::Not(Box::new(column("café").into()))]
+        );
+        let ExprKind::Comparison(comparison) = &entries("{café:1}")[0] else {
+            panic!("expected a comparison");
+        };
+        assert_eq!(comparison.left, ComparisonSide::Expr(column("café").into()));
+    }
+
+    #[test]
+    fn a_bare_word_can_be_the_lower_bound_of_a_range() {
+        // Whether or not the range includes the bound, the word is a column, as on the left-hand
+        // side of any comparison.
+        for source in ["{a..5:x}", "{a<..5:x}", "{a <..< 5:x}", "{!a<..5:x}"] {
+            let entry = entries(source).remove(0);
+            let entry = match entry {
+                ExprKind::Not(negated) => negated.kind,
+                entry => entry,
+            };
+            let ExprKind::Comparison(comparison) = entry else {
+                panic!("expected a comparison in {source:?}");
+            };
+            let ComparisonSide::Range(range) = &comparison.left else {
+                panic!("expected a range in {source:?}");
+            };
+            assert_eq!(range.lower.expr.kind, column("a"), "in {source:?}");
+        }
+    }
 }
