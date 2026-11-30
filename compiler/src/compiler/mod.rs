@@ -150,6 +150,19 @@ impl Compiler {
         let mut udt_ctes: Vec<Cte> = Vec::new();
         let mut udt_tables: Vec<Table> = Vec::new();
         for table_def in defs {
+            // A user-defined table compiles to a CTE of the same name, which would hide any table
+            // that the SQL names the same: a table of the schema, or an earlier user-defined table.
+            let name = TableName::new(table_def.name.clone());
+            let namesake = HashMap::from([(table_def.name.clone(), ())]);
+            let clashes = |other: &str| self.options.resolve_identifier(&namesake, other).is_some();
+            if udt_tables.iter().any(|table| clashes(&table.name)) {
+                return Err(msg::user_table_defined_twice(&table_def.name).at(table_def.name_loc));
+            }
+            if self.schema.find_table(&self.options, &name).is_some() {
+                return Err(
+                    msg::user_table_named_like_a_table(&table_def.name).at(table_def.name_loc)
+                );
+            }
             let stage = compile_pipeline(
                 &self.options,
                 &self.schema,

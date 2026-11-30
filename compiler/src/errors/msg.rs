@@ -454,6 +454,20 @@ pub fn compare_range_without_eq() -> Error {
     Error::compile("Range comparison must use the `:` operator.")
 }
 
+pub fn user_table_defined_twice(name: &str) -> Error {
+    Error::compile(format!(
+        "The user-defined table `#{name}` is defined more than once."
+    ))
+    .with_hint("Give each user-defined table a name of its own.")
+}
+
+pub fn user_table_named_like_a_table(name: &str) -> Error {
+    Error::compile(format!(
+        "The user-defined table `#{name}` has the name of a table in the schema, which it would hide."
+    ))
+    .with_hint("Give the user-defined table a name of its own.")
+}
+
 pub fn computed_column_unknown_table(table_name: &str) -> Error {
     Error::compile(format!(
         "Computed column refers to unknown table `{table_name}`."

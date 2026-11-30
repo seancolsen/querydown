@@ -2122,6 +2122,9 @@ defined with `#name = #( query )`.
 ```
 
 - The name can be the base table of the query, or of a later user-defined table.
+- Each user-defined table needs a name of its own, which no other user-defined table has, and which
+  isn't the name of a table in the schema. Otherwise the compiler reports an error, as the table
+  would hide the other one.
 - The result columns of the inner query are the columns of the table.
 - As with the result of a [pipeline](#pipeline-of-multiple-queries) stage, those columns have no
   relationships, and only the dates, datetimes, and durations among them keep their types.
@@ -2175,7 +2178,8 @@ Here `@recent` uses the second definition of `@cutoff`, `1m`, even though it's w
 two.
 
 The same goes for functions, computed columns, and custom comparisons, including a table's
-[default text search](#configuring-the-default-text-search). An application that supplies
+[default text search](#configuring-the-default-text-search). A user-defined table can't be defined
+again, though: [each one needs a name of its own](#user-defined-tables). An application that supplies
 definitions [ahead of each query](./setup/rust.md#supply-definitions-for-your-users) puts them before
 yours, so a definition of yours replaces the application's definition of the same name.
 

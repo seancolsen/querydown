@@ -430,7 +430,31 @@ fn user_defined_table_can_not_use_a_later_one() {
     assert_eq!(error_location(input), (8, "#a"));
 }
 
+#[test]
+fn user_defined_table_defined_twice_is_rejected() {
+    // Both would compile to CTEs of the same name, which isn't valid SQL.
+    let input = "#a = #( #issues $id )\n#a = #( #issues $title )\n#a $title";
+    assert_eq!(
+        compile(input).unwrap_err(),
+        "The user-defined table `#a` is defined more than once."
+    );
+    assert_eq!(error_location(input), (22, "#a"));
+    // With flexible identifier resolution, names that resolve to each other clash.
+    let input = "#my_table = #( #issues $id )\n#MyTable = #( #issues $title )\n#MyTable $title";
+    assert!(compile(input).is_err());
+}
 
+#[test]
+fn user_defined_table_named_like_a_table_of_the_schema_is_rejected() {
+    // Its CTE would hide the real table from the rest of the SQL, as in the join to `users` here.
+    let input = "#users = #( #issues $id )\n#issues $author.username";
+    assert_eq!(
+        compile(input).unwrap_err(),
+        "The user-defined table `#users` has the name of a table in the schema, which it would hide."
+    );
+    assert_eq!(error_location(input), (0, "#users"));
+    assert!(compile("#Users = #( #issues $id )\n#Users $id").is_err());
+}
 
 #[test]
 fn queries_in_definitions_do_not_see_the_definitions_outside_them() {

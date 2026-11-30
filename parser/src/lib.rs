@@ -243,6 +243,10 @@ mod tests {
             panic!("expected a path, got {:?}", aggregate.args[0]);
         };
         assert_eq!(at(source, parts[0].loc), "#comments(user)");
+
+        let source = "#open = #( #issues status:open )\n#open $title";
+        let query = parse(source).unwrap();
+        assert_eq!(at(source, query.definitions.tables[0].name_loc), "#open");
     }
 
     #[test]
