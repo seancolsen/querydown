@@ -527,7 +527,7 @@ fn table_name_part(text: &str, names: usize, index: usize) -> Option<Range<usize
 }
 
 /// The offset after the whitespace and the comments that begin `text` at `position`.
-fn skip_padding(text: &str, mut position: usize) -> usize {
+pub(super) fn skip_padding(text: &str, mut position: usize) -> usize {
     loop {
         let rest = &text[position..];
         if let Some(c) = rest.chars().next().filter(|c| c.is_whitespace()) {

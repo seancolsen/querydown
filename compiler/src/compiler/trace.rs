@@ -356,7 +356,6 @@ pub(crate) enum ColumnOrigin {
     Glob {
         /// The whole statement, from its `$` through its adjustments
         /// ([`ColumnGlob::statement_loc`]).
-        #[allow(dead_code)] // Until the removal of what code refers to uses it.
         statement_loc: Loc,
         /// From the glob's head through its `*` ([`ColumnGlob::loc`]).
         glob_loc: Loc,

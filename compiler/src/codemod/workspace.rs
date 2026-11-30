@@ -30,7 +30,7 @@ use crate::schema::{edit::SchemaEdit, ColumnId, Schema, TableId};
 use crate::{CompileResult, Compiler, Error, Options};
 
 use super::edits::EditSet;
-use super::{annotate, msg, rename, Code, ModOutcome, Modification, Target};
+use super::{annotate, msg, remove, rename, Code, ModOutcome, Modification, Target};
 
 // -------------------------------------------------------------------------------------------------
 // Parsing and assembling
@@ -250,10 +250,6 @@ pub(crate) struct World<'a> {
 
 /// Code with edits made to it, traced in a [`World`].
 pub(crate) struct Retraced {
-    /// The text of the code, with the edits made.
-    #[allow(dead_code)]
-    // Until the removal of what code refers to uses it, to repair the code.
-    pub code: String,
     /// The trace of the edited code, or why it doesn't compile. The locations in the trace, and
     /// in the error, are within the edited code (and the edited prelude): see
     /// [`Workspace::original_location`].
@@ -322,11 +318,7 @@ impl<'a> Workspace<'a> {
             Modification::Rename { target, name } => {
                 rename::rename(self, modification, target, name)
             }
-            // PHASE C2: removal goes here. It can find what refers to the target as renaming
-            // does (`Workspace::subject`, and the references of `Workspace::trace`), take
-            // entries out with `EditSet::delete_entry`, and check its work in the world after
-            // the removal with `Workspace::world_after` and `Workspace::retrace`.
-            Modification::Remove { .. } => Err(msg::removal_not_implemented()),
+            Modification::Remove { target } => remove::remove(self, modification, target),
             Modification::SetQueryAnnotation { annotation } => {
                 annotate::set_query_annotation(self, annotation.as_ref())
             }
@@ -750,7 +742,7 @@ impl<'a> Workspace<'a> {
             .map_err(|error| msg::modified_code_is_invalid(&error))?;
         let assembled = assemble(&world.prelude, &parsed, world.base_table.as_ref());
         let trace = trace_assembled(self.options(), self.schema_in(world), assembled);
-        Ok(Retraced { code, trace })
+        Ok(Retraced { trace })
     }
 
     /// Compiles the code as it was given, with its prelude.

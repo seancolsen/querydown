@@ -21,6 +21,9 @@ struct Edit {
     start: usize,
     end: usize,
     text: String,
+    /// For the deletion of an entry (see [`EditSet::delete_entry`]): where the entry itself is,
+    /// without the whitespace that goes with it.
+    entry: Option<(usize, usize)>,
 }
 
 /// Which end of a span an offset is.
@@ -95,7 +98,10 @@ impl<'a> EditSet<'a> {
     /// Replaces the bytes from `start` to `end` with `text`. Replacing text with the same text is
     /// no edit at all, and neither is an edit that's there already.
     pub fn replace(&mut self, start: usize, end: usize, text: impl Into<String>) {
-        let text = text.into();
+        self.add(start, end, text.into(), None);
+    }
+
+    fn add(&mut self, start: usize, end: usize, text: String, entry: Option<(usize, usize)>) {
         let in_source = start <= end
             && end <= self.source.len()
             && self.source.is_char_boundary(start)
@@ -107,7 +113,12 @@ impl<'a> EditSet<'a> {
         if self.source[start..end] == text {
             return;
         }
-        let edit = Edit { start, end, text };
+        let edit = Edit {
+            start,
+            end,
+            text,
+            entry,
+        };
         if self.edits.contains(&edit) {
             return;
         }
@@ -132,7 +143,6 @@ impl<'a> EditSet<'a> {
 
     /// Deletes the bytes from `start` to `end`, and nothing else. To take out something that's
     /// set apart from what's around it by whitespace, use [`EditSet::delete_entry`].
-    #[allow(dead_code)] // Until the removal of what code refers to uses it.
     pub fn delete(&mut self, start: usize, end: usize) {
         self.replace(start, end, "");
     }
@@ -147,13 +157,52 @@ impl<'a> EditSet<'a> {
     ///   the entry.
     /// - What was on either side of the entry stays apart: where nothing else would separate the
     ///   two, a space does.
+    ///
+    /// Entries that are deleted next to one another go as one, so that the whitespace between them
+    /// (which each would otherwise take with it) goes too.
     pub fn delete_entry(&mut self, start: usize, end: usize) {
         if start > end || end > self.source.len() {
             self.conflict = true;
             return;
         }
-        let (start, end, text) = entry_removal(self.source, start, end);
-        self.replace(start, end, text);
+        let (mut start, mut end) = (start, end);
+        loop {
+            let (from, to, _) = entry_removal(self.source, start, end);
+            // Only whitespace is deleted along with an entry, so two deletions of entries that
+            // overlap have nothing but whitespace between the entries.
+            let neighbour = self
+                .edits
+                .iter()
+                .position(|other| other.entry.is_some() && from < other.end && other.start < to);
+            let Some(index) = neighbour else {
+                break;
+            };
+            let (other_start, other_end) = self.edits.remove(index).entry.unwrap_or_default();
+            start = start.min(other_start);
+            end = end.max(other_end);
+        }
+        let (from, to, text) = entry_removal(self.source, start, end);
+        self.add(from, to, text.to_string(), Some((start, end)));
+    }
+
+    /// Whether an edit changes any of `span`, which is a part of the text of this set's section.
+    pub fn touches(&self, span: SourceSpan) -> bool {
+        span.section == self.section
+            && self.edits.iter().any(|edit| {
+                (edit.start < span.end && span.start < edit.end)
+                    || (edit.start == edit.end && span.start < edit.start && edit.start < span.end)
+            })
+    }
+
+    /// Whether an edit replaces the whole of `span` (which isn't empty), a part of the text of this
+    /// set's section: whether what's there is gone.
+    pub fn removes(&self, span: SourceSpan) -> bool {
+        span.section == self.section
+            && span.start < span.end
+            && self
+                .edits
+                .iter()
+                .any(|edit| edit.start <= span.start && span.end <= edit.end)
     }
 
     /// The text with every edit made.
@@ -479,5 +528,79 @@ mod tests {
         assert_eq!(without("{ <a:1> b:2 }"), "{ b:2 }");
         assert_eq!(without("{ a:1 <b:2> }"), "{ a:1 }");
         assert_eq!(without("{<a:1>}"), "{}");
+    }
+
+    /// `source` without the entries written between `<` and `>`, deleted in the order given.
+    fn without_all(marked: &str, order: &[usize]) -> String {
+        let source = marked.replace(['<', '>'], "");
+        let mut entries = Vec::new();
+        let mut offset = 0;
+        let mut start = 0;
+        for c in marked.chars() {
+            match c {
+                '<' => start = offset,
+                '>' => entries.push((start, offset)),
+                c => offset += c.len_utf8(),
+            }
+        }
+        let mut set = edits(&source);
+        for index in order {
+            let (start, end) = entries[*index];
+            set.delete_entry(start, end);
+        }
+        set.apply().unwrap()
+    }
+
+    #[test]
+    fn entries_side_by_side_go_as_one() {
+        // Each would take the whitespace between them, so they'd overlap.
+        for order in [[0, 1], [1, 0]] {
+            assert_eq!(without_all("<a:1> <b:2> c:3", &order), "c:3");
+            assert_eq!(without_all("#t <a:1> <b:2> c:3", &order), "#t c:3");
+            assert_eq!(without_all("#t <a:1> <b:2>", &order), "#t");
+            assert_eq!(without_all("<a:1>\n<b:2>\nc:3", &order), "c:3");
+            assert_eq!(
+                without_all("#t\n  <a:1>\n  <b:2>\n  c:3", &order),
+                "#t\n  c:3"
+            );
+            assert_eq!(without_all("#t\n  <a:1> <b:2>\n  c:3", &order), "#t\n  c:3");
+            assert_eq!(without_all("{<a:1> <b:2> c:3}", &order), "{c:3}");
+            assert_eq!(without_all("{c:3 <a:1> <b:2>}", &order), "{c:3}");
+        }
+        // A comment between them stays.
+        assert_eq!(
+            without_all("#t\n  <a:1> // one\n  <b:2>\n  c:3", &[0, 1]),
+            "#t\n  // one\n  c:3"
+        );
+        // So do entries apart from one another.
+        assert_eq!(without_all("<a:1> c:3 <b:2>", &[1, 0]), "c:3");
+        assert_eq!(without_all("<a:1> <b:2> c:3 <d:4>", &[1, 2, 0]), "c:3");
+    }
+
+    #[test]
+    fn what_edits_touch_and_remove_is_known() {
+        let mut set = EditSet::new(Some(Section::Prelude), "@a = 1\n@b = 2\n@c = 3");
+        set.delete_entry(7, 13);
+        set.replace(19, 20, "4");
+        let span = |start, end| SourceSpan {
+            section: Some(Section::Prelude),
+            start,
+            end,
+        };
+        assert_eq!(set.apply().unwrap(), "@a = 1\n@c = 4");
+        assert!(set.removes(span(7, 13)));
+        assert!(set.removes(span(8, 9)));
+        assert!(!set.removes(span(0, 6)));
+        assert!(!set.removes(span(14, 20)));
+        assert!(set.touches(span(14, 20)));
+        assert!(set.touches(span(19, 20)));
+        assert!(!set.touches(span(14, 19)));
+        assert!(!set.touches(span(0, 6)));
+        // In another section's text.
+        assert!(!set.touches(SourceSpan {
+            section: None,
+            start: 7,
+            end: 13
+        }));
     }
 }

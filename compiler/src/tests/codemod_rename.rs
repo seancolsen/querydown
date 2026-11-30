@@ -1498,22 +1498,6 @@ fn code_that_does_not_parse_or_compile_is_an_error() {
     assert_eq!(&prelude[error.span.unwrap().range()], "nope");
 }
 
-#[test]
-fn removal_is_not_implemented_yet() {
-    let error = compiler()
-        .modify(
-            "",
-            Code::Query("#issues $title"),
-            &Modification::remove(column("issues", "title")),
-        )
-        .unwrap_err();
-    assert_eq!(error.kind, ErrorKind::Modification);
-    assert_eq!(
-        error.message,
-        "Removing what code refers to isn't implemented yet."
-    );
-}
-
 // -------------------------------------------------------------------------------------------------
 // JSON
 // -------------------------------------------------------------------------------------------------

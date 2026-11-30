@@ -945,3 +945,258 @@ fn annotations_are_set_and_removed_in_a_sample_of_the_corpus() {
         "{failures} corpus queries failed. See output above."
     );
 }
+
+// -------------------------------------------------------------------------------------------------
+// Removal
+// -------------------------------------------------------------------------------------------------
+
+/// The change that removing `target` is to the database, if it's one.
+fn removal_edit(target: &Target) -> Option<SchemaEdit<'_>> {
+    match target {
+        Target::Schema { schema } => Some(SchemaEdit::RemoveSchema { schema }),
+        Target::Table { schema, table } => Some(SchemaEdit::RemoveTable { schema, table }),
+        Target::Column {
+            schema,
+            table,
+            column,
+        } => Some(SchemaEdit::RemoveColumn {
+            schema,
+            table,
+            column,
+        }),
+        _ => None,
+    }
+}
+
+/// What came of the removals.
+#[derive(Default)]
+struct RemovalTally {
+    queries: usize,
+    removals: usize,
+    modified: usize,
+    unchanged: usize,
+    /// The removals that the code couldn't be adapted to (a modification error).
+    refused: usize,
+}
+
+impl RemovalTally {
+    fn summary(&self) -> String {
+        format!(
+            "{} queries, {} removals: {} changed the code, {} left it unchanged, {} were refused",
+            self.queries, self.removals, self.modified, self.unchanged, self.refused
+        )
+    }
+}
+
+/// Checks the removal of what the query `source` depends on (one dependency in `one_in`, varied
+/// by `number`), with a compiler made of `schema_json` and the options that `options` builds:
+///
+/// - The removal never panics, and fails only with an
+///   [`ErrorKind::Modification`](crate::ErrorKind::Modification) error: the code can't be
+///   adapted to it.
+/// - When the code is modified, the new code compiles against the database without what's
+///   removed, and doesn't depend on it. It compiles against the database as it is, too, where
+///   removing the same thing again leaves it unchanged.
+/// - When the code is unchanged, it compiles against the database without what's removed.
+fn check_removals(
+    schema_json: &str,
+    options: &dyn Fn() -> Options,
+    source: &str,
+    number: usize,
+    one_in: usize,
+    tally: &mut RemovalTally,
+) -> Result<(), String> {
+    let compiler = Compiler::new(schema_json, options()).unwrap();
+    if compiler.compile(source.to_string()).is_err() {
+        return Ok(());
+    }
+    tally.queries += 1;
+    let workspace = open(&compiler, source)?;
+    let request = AnalysisRequest::new().with_dependencies();
+    let dependencies = analyze(&workspace, &request).dependencies.unwrap();
+    let mut targets: Vec<Target> = dependencies
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| (index + number).is_multiple_of(one_in))
+        .map(|(_, dependency)| dependency.target.clone())
+        .collect();
+    // And a column that the query doesn't depend on, of a table that it does depend on, which
+    // the query does without (as when it shows every column of the table).
+    targets.extend(other_column(&compiler, &dependencies, number));
+    for target in &targets {
+        let problem = |problem: String| format!("Removing {target:?}: {problem}");
+        tally.removals += 1;
+        let removal = Modification::remove(target.clone());
+        let outcome = match modify(&workspace, &removal).map_err(&problem)? {
+            Ok(outcome) => outcome,
+            Err(error) if error.kind == ErrorKind::Modification => {
+                tally.refused += 1;
+                continue;
+            }
+            Err(error) => return Err(problem(refusal(source, &removal, &error))),
+        };
+        let edited;
+        let without = match removal_edit(target) {
+            Some(edit) => {
+                edited = compiler.with_edited_schema(edit, options()).unwrap();
+                &edited
+            }
+            None => &compiler,
+        };
+        let new_code = match &outcome {
+            ModOutcome::Unchanged => {
+                tally.unchanged += 1;
+                open(without, source)
+                    .map_err(|error| problem(format!("The unchanged code: {error}")))?;
+                continue;
+            }
+            ModOutcome::Modified(new_code) => new_code,
+        };
+        tally.modified += 1;
+        let located = |problem: String| format!("{problem}\nThe new code:\n{new_code}");
+        let after = open(without, new_code)
+            .map_err(&located)
+            .map_err(&problem)?;
+        let found = analyze(&after, &request).dependencies.unwrap();
+        if found.iter().any(|dependency| dependency.target == *target) {
+            return Err(problem(located("The new code still depends on it.".into())));
+        }
+        let again = open(&compiler, new_code)
+            .map_err(|error| located(format!("Against the database as it is: {error}")))
+            .map_err(&problem)?;
+        match modify(&again, &removal).map_err(&problem)? {
+            Ok(ModOutcome::Unchanged) => {}
+            Ok(ModOutcome::Modified(code)) => {
+                return Err(problem(located(format!(
+                    "Removing it again changes the code again, to:\n{code}"
+                ))))
+            }
+            Err(error) => {
+                return Err(problem(located(format!(
+                    "Removing it again fails:\n{}",
+                    error.render(new_code)
+                ))))
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A column that's not among `dependencies`, of a table that is: which ones vary with `number`.
+fn other_column(compiler: &Compiler, dependencies: &[Dependency], number: usize) -> Option<Target> {
+    let tables: Vec<(&Vec<String>, &String)> = dependencies
+        .iter()
+        .filter_map(|dependency| match &dependency.target {
+            Target::Table { schema, table } => Some((schema, table)),
+            _ => None,
+        })
+        .collect();
+    let (schema, table) = *tables.get(number % tables.len().max(1))?;
+    let name = TableName::in_schema(schema.clone(), table.as_str());
+    let found = compiler.schema().find_table(compiler.options(), &name)?;
+    let mut columns: Vec<Target> = found
+        .columns
+        .values()
+        .map(|column| Target::Column {
+            schema: schema.clone(),
+            table: table.clone(),
+            column: column.name.clone(),
+        })
+        .filter(|column| !dependencies.iter().any(|d| d.target == *column))
+        .collect();
+    columns.sort_by_key(|column| format!("{column:?}"));
+    columns.get(number % columns.len().max(1)).cloned()
+}
+
+/// Checks the removals of every other query of the corpus: those whose number is `parity`, modulo
+/// two.
+fn check_corpus_removals(parity: usize) {
+    let cases = load_cases();
+    let soloed = has_soloed(&cases);
+    let mut tally = RemovalTally::default();
+    let mut failures = 0usize;
+    for (number, case) in cases.iter().enumerate() {
+        if number % 2 != parity || is_skipped(case) || (soloed && !is_soloed(case)) {
+            continue;
+        }
+        let source = case.args.first().expect("missing input code block");
+        let options = || build_case_options(&case.options, &case.options.dialect);
+        let checked = check_removals(
+            &case.options.schema_json,
+            &options,
+            source,
+            number / 2,
+            REMOVE_ONE_IN,
+            &mut tally,
+        );
+        if let Err(problem) = checked {
+            let location = format!("corpus.md:{} {}", case.line_number, case.name);
+            println!("{}", report(&location, source, &problem));
+            failures += 1;
+        }
+    }
+    println!("{}", tally.summary());
+    assert!(
+        soloed
+            || (tally.queries > 250
+                && tally.modified > 300
+                && tally.unchanged > 200
+                && tally.refused < tally.removals / 2),
+        "expected to check the corpus, but checked only: {}",
+        tally.summary()
+    );
+    assert_eq!(
+        failures, 0,
+        "{failures} corpus queries failed. See output above."
+    );
+}
+
+/// Of the dependencies of each query, one in this many is removed.
+const REMOVE_ONE_IN: usize = 3;
+
+#[test]
+fn what_corpus_queries_depend_on_is_removed_first_half() {
+    check_corpus_removals(0);
+}
+
+#[test]
+fn what_corpus_queries_depend_on_is_removed_second_half() {
+    check_corpus_removals(1);
+}
+
+#[test]
+fn what_docs_examples_depend_on_is_removed() {
+    let examples = load_examples();
+    let schema_json = get_test_resource("issue_schema.json");
+    let mut tally = RemovalTally::default();
+    let mut failures = 0usize;
+    for (number, example) in examples.iter().enumerate() {
+        let options = || Options {
+            limit: example.limit,
+            offset: example.offset,
+            ..build_options(IdentifierResolution::Flexible, "postgres")
+        };
+        let checked = check_removals(
+            &schema_json,
+            &options,
+            &example.source,
+            number,
+            REMOVE_ONE_IN,
+            &mut tally,
+        );
+        if let Err(problem) = checked {
+            println!("{}", report(&example.location(), &example.source, &problem));
+            failures += 1;
+        }
+    }
+    println!("{}", tally.summary());
+    assert!(
+        tally.queries > 200
+            && tally.modified > 300
+            && tally.unchanged > 150
+            && tally.refused < tally.removals / 2,
+        "expected to check the docs' examples, but checked only: {}",
+        tally.summary()
+    );
+    assert_eq!(failures, 0, "{failures} failure(s). See output above.");
+}

@@ -17,8 +17,6 @@ use super::primitive_schema::{PrimitiveReference, PrimitiveSchema, PrimitiveTabl
 /// resolution). A `schema` is the names of a schema, outermost first, and is empty for the current
 /// schema. An edit that names something the schema doesn't have changes nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-// Nothing but the tests removes anything yet. Remove this once something does.
-#[allow(dead_code)]
 pub(crate) enum SchemaEdit<'a> {
     /// Gives the schema at `schema` (which is never the current schema) the new last name `name`.
     /// So do the schemas nested within it: every table whose schema begins with `schema` follows.

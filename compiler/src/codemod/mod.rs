@@ -66,7 +66,9 @@
 //!   to the same things as before, each in the same place. If it wouldn't — because the new name
 //!   is taken, or would be read as something else where it's written — the mod fails with an
 //!   [`ErrorKind::Modification`](crate::ErrorKind::Modification) error, which says why, and where
-//!   in the code. Nothing is ever returned that means something else than the code did.
+//!   in the code. Nothing is ever returned that means something else than the code did. (A
+//!   removal can't help changing what the code means, but what it returns compiles, in the world
+//!   as it will be: see [Removing](#removing).)
 //!
 //! # What a target names
 //!
@@ -115,6 +117,120 @@
 //!   uses such a definition then refuses the rename, with an error located in the prelude
 //!   ([`Section::Prelude`]), rather than be left with a prelude that it doesn't compile with.
 //!
+//! # Removing
+//!
+//! [`Modification::Remove`] adapts the code to the removal of the target: a schema (with the
+//! schemas and tables within it), a table (with its columns), a column, or a definition. What
+//! refers to the target is taken out of the code, and so is what refers to it only through
+//! something else that has to go:
+//!
+//! ```
+//! # use querydown::{Code, Compiler, ErrorKind, IdentifierResolution, ModOutcome, Modification, Options, Postgres, Target};
+//! # fn main() -> Result<(), querydown::Error> {
+//! # let schema_json = r#"{
+//! #     "tables": [
+//! #         {"name": "issues", "columns": [{"name": "id"}, {"name": "title"}, {"name": "author"}]},
+//! #         {"name": "users", "columns": [{"name": "id"}, {"name": "username"}]}
+//! #     ],
+//! #     "links": [{
+//! #         "from": {"table": "issues", "column": "author"},
+//! #         "to": {"table": "users", "column": "id"},
+//! #         "unique": false
+//! #     }]
+//! # }"#;
+//! # let options = Options {
+//! #     dialect: Box::new(Postgres()),
+//! #     identifier_resolution: IdentifierResolution::Flexible,
+//! #     limit: None,
+//! #     offset: None,
+//! # };
+//! let compiler = Compiler::new(schema_json, options)?;
+//!
+//! // The column `issues.title` is about to be removed.
+//! let remove = Modification::remove(Target::column("issues", "title"));
+//! let query = "@shout = title|uppercase\n#issues\n  title:crash  // crashes\n  $id\n  $@shout";
+//! assert_eq!(
+//!     compiler.modify("", Code::Query(query), &remove)?,
+//!     ModOutcome::Modified("#issues\n  // crashes\n  $id".to_string())
+//! );
+//!
+//! // So is the table `users`: whatever leads to it goes.
+//! let remove = Modification::remove(Target::table("users"));
+//! let query = "#issues author{username:alice} $id $author.( $username $id )";
+//! let outcome = compiler.modify("", Code::Query(query), &remove)?;
+//! assert_eq!(outcome, ModOutcome::Modified("#issues $id".to_string()));
+//!
+//! // But a query can't do without its base table.
+//! let remove = Modification::remove(Target::table("issues"));
+//! let error = compiler.modify("", Code::Query("#issues $id"), &remove).unwrap_err();
+//! assert_eq!(error.kind, ErrorKind::Modification);
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! ## What's taken out
+//!
+//! What's taken out of the code is the least part of it that holds what refers to the target and
+//! can go, leaving code that still makes sense. That's an *entry* of some list:
+//!
+//! - a condition: at the top of a query, within `{…}` or `[…]`, in the filter of a `#table{…}`, in
+//!   a scoped condition set (`author{…}`), or in an expansion (the `description` of
+//!   `[title description]:crash`);
+//! - a result column (`$…`), or an adjustment of a glob (the `title \h` of `$*(title \h)`);
+//! - a sorting entry: a `\\…` of its own, one within an aggregate function's parentheses, or one
+//!   in the definition of a window (`%%( … )`);
+//! - a definition.
+//!
+//! Where every entry of a list goes, what holds the list goes too: a `#table{…}` filter loses its
+//! braces, and a glob its parentheses, while a `{…}` set, a scoped condition set, an expansion, and
+//! a nesting group (`$author.( … )`) go along with the entry that holds them. A nesting group goes
+//! with its head, too (the `author` of `$author.( $username )`). A subquery, or a user-defined
+//! table, that would be left without its base table or without result columns goes as a whole.
+//!
+//! A definition that goes is removed in turn, along with what refers to it, and so on. That's true
+//! of a definition of the prelude, as well: the code loses what uses it.
+//!
+//! An entry is taken out with the whitespace that set it apart (and the comma, in a list written
+//! with commas), and nothing else is changed: an expression is never rewritten, and a comment
+//! after an entry stays where it was.
+//!
+//! What's referred to includes what code uses without naming it: the columns that a path follows
+//! a link by, and the tables along the way to a `#table` (the `#labels` of the issues pass through
+//! `issue_labels`, say). On the other hand, what the compiler finds for itself adapts to what's
+//! there, and needs no change: a glob (`$*`) and a query without result columns show the columns
+//! that are there, a search searches them, and the computed columns and custom comparisons that
+//! the compiler looks for by name (one that a glob lists in place of a column of the same name,
+//! and those that configure a search or the comparison of a linked record) are simply not found.
+//!
+//! The code that's left is compiled against the database without the target, and with the prelude
+//! as the same removal leaves it. Where it doesn't compile because of something that refers to
+//! nothing that's removed — as when a later stage of a pipeline uses a column of the stage before
+//! by its alias, and that column is gone — the entry where it doesn't compile is taken out as
+//! well.
+//!
+//! ## What can't be removed
+//!
+//! The removal fails, with an [`ErrorKind::Modification`](crate::ErrorKind::Modification) error
+//! located at the code at fault, where the code can't do without the target:
+//!
+//! - when it's (or goes with) the **base table** of the query, of a query of a union, or of a
+//!   section of a query ([`Code::Conditions`], [`Code::Sorting`], [`Code::Display`]);
+//! - when it's needed by the **last result column** of a query, a stage of its pipeline, a query of
+//!   a union, or the [result columns](Code::Display) of a section, which without any would show
+//!   every column of its table instead;
+//! - when the code still wouldn't compile, and taking out what doesn't compile doesn't help: the
+//!   queries of a union that would no longer have the same number of result columns, say, or a
+//!   later stage that would be left without result columns.
+//!
+//! Conditions, sorting, and definitions may be left empty.
+//!
+//! ## What a removal can't follow
+//!
+//! As with a rename (see [above](#what-a-rename-cant-follow)), code that's never compiled is left
+//! as it is: the columns named in a constant or a function that nothing uses are unknown, so the
+//! definition stays. That's always so of a prelude that's modified on its own. But code that uses
+//! such a definition of its prelude finds what it refers to, and doesn't use it any more.
+//!
 //! # Annotations
 //!
 //! [`Modification::SetQueryAnnotation`] sets or removes the annotation of a whole query
@@ -127,6 +243,7 @@
 mod annotate;
 pub(crate) mod edits;
 pub(crate) mod msg;
+mod remove;
 mod rename;
 pub(crate) mod workspace;
 
@@ -427,10 +544,9 @@ pub enum Modification {
     /// stays in its schema, and a column or a definition on its table: `name` is only the last
     /// name of the target.
     Rename { target: Target, name: String },
-    /// Takes out of the code everything that refers to `target`, which is about to be removed.
-    ///
-    /// **Not implemented yet**: this fails with an
-    /// [`ErrorKind::Modification`](crate::ErrorKind::Modification) error.
+    /// Takes out of the code what refers to `target`, which is about to be removed. Fails where the
+    /// code can't do without it, as when it's the query's base table. See
+    /// [Removing](self#removing).
     Remove { target: Target },
     /// Sets the annotation of a whole query (`\\\{…}`) to `annotation`, which is an
     /// [object](AnnotationValue::Object), or removes it. Only a [whole query](Code::Query) has

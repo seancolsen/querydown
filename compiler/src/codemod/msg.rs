@@ -4,11 +4,6 @@
 
 use crate::Error;
 
-// PHASE C2: removal replaces this.
-pub fn removal_not_implemented() -> Error {
-    Error::modification("Removing what code refers to isn't implemented yet.")
-}
-
 pub fn empty_name() -> Error {
     Error::modification("The new name is empty.")
 }
@@ -29,6 +24,49 @@ pub fn name_not_plain(kind: &str, name: &str) -> Error {
 
 pub fn current_schema_has_no_name() -> Error {
     Error::modification("The current schema has no name in Querydown, so it can't be renamed.")
+}
+
+pub fn current_schema_not_removable() -> Error {
+    Error::modification("The current schema has no name in Querydown, so it can't be removed.")
+}
+
+/// For these, `what` is what's being removed, or what goes along with it, as
+/// [`Workspace::describe`](super::workspace::Workspace::describe) says: "the column
+/// `issues.title`".
+pub fn base_table_removed(what: &str) -> Error {
+    Error::modification(format!(
+        "The query can't do without {what}, which is its base table."
+    ))
+}
+
+/// `column` is the code of the result column that would go.
+pub fn last_column_removed(what: &str, column: &str) -> Error {
+    Error::modification(format!(
+        "The query can't do without {what}: `{column}` refers to it, and is the last of its \
+         query's result columns. (A query without result columns shows every column of its \
+         table.)"
+    ))
+}
+
+/// `code` is the code that refers to what's removed.
+pub fn not_removable(what: &str, code: &str) -> Error {
+    Error::modification(format!(
+        "The code can't do without {what}: `{code}` refers to it, and isn't a part of the code \
+         that can be taken out."
+    ))
+}
+
+pub fn still_refers(what: &str, code: &str) -> Error {
+    Error::modification(format!(
+        "After the change, `{code}` would still refer to {what}. (This is a bug in Querydown.)"
+    ))
+}
+
+pub fn removal_unsettled() -> Error {
+    Error::modification(
+        "The code can't be adapted to the removal: what it no longer compiles without keeps \
+         changing. (This is a bug in Querydown.)",
+    )
 }
 
 /// `what` says what has the name already: "the schema `/sales`", "another column of the table
