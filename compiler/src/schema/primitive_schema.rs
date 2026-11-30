@@ -1,12 +1,12 @@
 use serde::{Deserialize, Deserializer};
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct PrimitiveSchema {
     pub tables: Vec<PrimitiveTable>,
     pub links: Vec<PrimitiveLink>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct PrimitiveTable {
     pub name: String,
     /// The schema the table is in. Absent for a table in the current schema.
@@ -15,7 +15,7 @@ pub struct PrimitiveTable {
     pub columns: Vec<PrimitiveColumn>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct PrimitiveColumn {
     pub name: String,
     /// The column's data type, as a free-form string (e.g. `"text"`, `"integer"`, `"text[]"`).
@@ -25,7 +25,7 @@ pub struct PrimitiveColumn {
     pub r#type: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct PrimitiveReference {
     pub table: String,
     /// The schema of `table`. Absent for a table in the current schema.
@@ -34,7 +34,7 @@ pub struct PrimitiveReference {
     pub column: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct PrimitiveLink {
     pub from: PrimitiveReference,
     pub to: PrimitiveReference,

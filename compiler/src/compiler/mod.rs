@@ -10,6 +10,7 @@ mod rendering;
 mod result_columns;
 mod scope;
 mod temporal;
+pub(crate) mod trace;
 mod typing;
 mod window;
 
@@ -25,7 +26,10 @@ use serde::Serialize;
 use crate::{
     error::Error,
     errors::msg,
-    schema::{primitive_schema::PrimitiveSchema, Column as SchemaColumn, Schema, Table, ValueType},
+    schema::{
+        edit::SchemaEdit, primitive_schema::PrimitiveSchema, Column as SchemaColumn, Schema, Table,
+        ValueType,
+    },
     sql::tree::{Column, Cte, Select, SqlExpr},
     Options,
 };
@@ -36,6 +40,7 @@ use self::{
     rendering::Render,
     result_columns::{convert_result_columns, convert_sort_exprs, ConvertedResultColumns},
     scope::{AggregateBan, ReservedNames, Scope, WindowBan},
+    trace::{DefinitionId, Forced, OutputColumn, Recorder, TableTrace},
     window::{extract_window_conditions, SplitConditions, WINDOW_PROJECTION_ALIAS_PREFIX},
 };
 
@@ -61,6 +66,10 @@ pub struct CompileResult {
 pub struct Compiler {
     options: Options,
     schema: Schema,
+    /// The description of the database that `schema` was built from, from which the schema of the
+    /// database with something renamed or removed can be derived (see [`crate::schema::edit`]).
+    #[allow(dead_code)] // Until the analysis of code uses it (see `trace`).
+    primitive_schema: PrimitiveSchema,
 }
 
 impl Compiler {
@@ -75,10 +84,56 @@ impl Compiler {
     pub fn new(schema_json: &str, options: Options) -> Result<Self, Error> {
         let primitive_schema = serde_json::from_str::<PrimitiveSchema>(schema_json)
             .map_err(|e| Error::schema(format!("The schema is not valid: {e}.")))?;
-        let schema = Schema::try_from(primitive_schema)?;
-        Ok(Self { options, schema })
+        let schema = Schema::try_from(primitive_schema.clone())?;
+        Ok(Self {
+            options,
+            schema,
+            primitive_schema,
+        })
+    }
+}
+
+// Nothing but the tests uses these yet: they're the groundwork for analyzing and modifying code.
+// Remove the `allow` once something does.
+#[allow(dead_code)]
+impl Compiler {
+    pub(crate) fn options(&self) -> &Options {
+        &self.options
     }
 
+    /// The database that queries are compiled against.
+    pub(crate) fn schema(&self) -> &Schema {
+        &self.schema
+    }
+
+    /// The database as it would be with `edit` made to it: something renamed or removed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`ErrorKind::Schema`](crate::ErrorKind::Schema) error if the edit leaves the
+    /// schema inconsistent, as when a column that a link starts from is given the name of another
+    /// such column of its table.
+    pub(crate) fn edited_schema(&self, edit: SchemaEdit) -> Result<Schema, Error> {
+        Schema::try_from(self.primitive_schema.edited(edit))
+    }
+
+    /// Traces `query`: compiles it as [`Compiler::compile_query`] does, and reports what it refers
+    /// to and what the columns of its result are. See [`trace::trace`].
+    pub(crate) fn trace(&self, query: Query, forced: Forced) -> Result<trace::Trace, Error> {
+        trace::trace(&self.options, &self.schema, query, forced)
+    }
+
+    /// Traces definitions that have no query. See [`trace::trace_definitions`].
+    pub(crate) fn trace_definitions(
+        &self,
+        definitions: &Definitions,
+        forced: Forced,
+    ) -> Result<trace::Trace, Error> {
+        trace::trace_definitions(&self.options, &self.schema, definitions, forced)
+    }
+}
+
+impl Compiler {
     /// Compiles Querydown source code into SQL plus its column and query annotations.
     ///
     /// # Errors
@@ -108,27 +163,8 @@ impl Compiler {
     /// relative to the text of the error's [`section`](Error::section).
     pub fn compile_query(&self, mut query: Query) -> Result<CompileResult, Error> {
         let query_annotation = query.annotation.take();
-        let user_tables = self.compile_user_tables(&query.definitions.tables, None)?;
-
-        let mut final_stage = compile_pipeline(
-            &self.options,
-            &self.schema,
-            query,
-            &user_tables.tables,
-            false,
-            &user_tables.reserved,
-        )?;
-
-        // The user-defined-table CTEs must come before any the main query produced, since the main
-        // query references them.
-        let mut ctes = user_tables.ctes;
-        ctes.append(&mut final_stage.select.ctes);
-        final_stage.select.ctes = ctes;
-
-        // Pagination applies to the result set as a whole, so only the outermost query is limited:
-        // never a user-defined table, an earlier pipeline stage, or a subquery.
-        final_stage.select.limit = self.options.limit;
-        final_stage.select.offset = self.options.offset;
+        let recorder = Recorder::default();
+        let (final_stage, _) = compile_whole(&self.options, &self.schema, query, &recorder, None)?;
 
         // Rendering only needs the dialect (for quoting), so the base table chosen here is
         // irrelevant; any real table works (and the query's own base table may be a user-defined
@@ -148,186 +184,299 @@ impl Compiler {
         })
     }
 
-    /// Compiles the user-defined tables (`#name = #( ... )`) of a query. Each one becomes a CTE,
-    /// plus a synthetic `Table` (named after the definition) representing its output columns, which
-    /// another user-defined table, or the query itself, can use as its base table.
-    ///
-    /// The tables can be defined in any order: each is compiled (and its CTE emitted) after the
-    /// tables it uses, and otherwise in the order they're written. When a name is defined more than
-    /// once, only the last definition counts, everywhere. A table that uses itself, directly or
-    /// through others, is an error.
-    ///
-    /// With `needed_by`, only the tables that the query uses (directly or through others) are
-    /// compiled. That's for autocompletion, which compiles a query whose other definitions may be
-    /// incomplete.
-    fn compile_user_tables(
-        &self,
-        defs: &[TableDef],
-        needed_by: Option<&Query>,
-    ) -> Result<UserTables, Error> {
-        let options = &self.options;
-        let same_name = |a: &str, b: &str| {
-            let lookup = HashMap::from([(a.to_owned(), ())]);
-            options.resolve_identifier(&lookup, b).is_some()
-        };
-        // The last definition of a name is the only one that counts.
-        let defs: Vec<&TableDef> = defs
-            .iter()
-            .enumerate()
-            .filter(|(i, def)| {
-                !defs[i + 1..]
-                    .iter()
-                    .any(|later| same_name(&later.name, &def.name))
-            })
-            .map(|(_, def)| def)
-            .collect();
-        let lookup: HashMap<String, usize> = defs
-            .iter()
-            .enumerate()
-            .map(|(i, def)| (def.name.clone(), i))
-            .collect();
-        // The user-defined table that a base table refers to, if it refers to one. (A user-defined
-        // table is never in a schema.)
-        let resolve = |name: &TableName| {
-            (!name.has_schema())
-                .then(|| options.resolve_identifier(&lookup, &name.name).copied())
-                .flatten()
-        };
-        // The user-defined tables that each one uses as a base table, and where it names them.
-        let uses: Vec<Vec<(usize, Loc)>> = defs
-            .iter()
-            .map(|def| {
-                base_tables(&def.query)
-                    .filter_map(|(name, loc)| resolve(name).map(|i| (i, loc)))
-                    .collect()
-            })
-            .collect();
-        let roots: Vec<usize> = match needed_by {
-            None => (0..defs.len()).collect(),
-            Some(query) => base_tables(query)
-                .filter_map(|(name, _)| resolve(name))
-                .collect(),
-        };
-        let mut ordering = Ordering {
-            uses: &uses,
-            done: vec![false; defs.len()],
-            stack: vec![],
-            order: vec![],
-        };
-        for root in roots {
-            if let Err((cycle, loc)) = ordering.visit(root) {
-                let names: Vec<&str> = cycle.iter().map(|&i| defs[i].name.as_str()).collect();
-                let mut error = msg::user_table_defined_in_terms_of_itself(&names);
-                // Within its own definition, a user-defined table's name refers to itself, even
-                // when the schema has a table of that name.
-                if let Some(table) = self.schema.find_table(options, &TableName::new(names[0])) {
-                    error = error.with_hint(msg::user_table_hides_table_hint(
-                        names[0],
-                        &table.written_name(),
-                    ));
-                }
-                return Err(error.at(loc));
-            }
-        }
-
-        let cte_names = self.user_table_cte_names(&defs);
-        let reserved = ReservedNames::new(
-            self.schema
-                .namespace
-                .tables
-                .keys()
-                .cloned()
-                .chain(cte_names.iter().cloned()),
-        );
-        let mut ctes = Vec::with_capacity(ordering.order.len());
-        let mut tables: Vec<Table> = Vec::with_capacity(ordering.order.len());
-        for i in ordering.order {
-            let def = defs[i];
-            // The tables that this one uses are compiled already, since they come first.
-            let stage = compile_pipeline(
-                options,
-                &self.schema,
-                def.query.clone(),
-                &tables,
-                true,
-                &reserved,
-            )?;
-            let mut table =
-                build_pipeline_table(def.name.clone(), &stage.output_names, &stage.output_types);
-            if cte_names[i] != def.name {
-                table.cte_name = Some(cte_names[i].clone());
-            }
-            tables.push(table);
-            ctes.push(Cte {
-                alias: cte_names[i].clone(),
-                select: stage.select,
-                // User-defined-table CTEs are used as a base table (via `FROM`), not joined, so this
-                // field is never consulted.
-                join_column_name: String::new(),
-            });
-        }
-        Ok(UserTables {
-            ctes,
-            tables,
-            reserved,
-        })
-    }
-
-    /// The name of each user-defined table's CTE. It's the table's own name, unless a CTE of that
-    /// name would hide a table of the current schema (which the SQL may refer to, as in a join), or
-    /// has the name of another user-defined table's CTE. Then it's the name followed by `_1`, `_2`,
-    /// and so on, whichever is free. Names are compared without regard to case, as DuckDB compares
-    /// them. (The compiler's own CTEs, such as `cte0`, avoid these names instead: see
-    /// [`ReservedNames`].)
-    fn user_table_cte_names(&self, defs: &[&TableDef]) -> Vec<String> {
-        let real: HashSet<String> = self
-            .schema
-            .namespace
-            .tables
-            .keys()
-            .map(|name| name.to_lowercase())
-            .collect();
-        let mut taken: HashSet<String> = real
-            .iter()
-            .cloned()
-            .chain(defs.iter().map(|def| def.name.to_lowercase()))
-            .collect();
-        let mut assigned: HashSet<String> = HashSet::new();
-        defs.iter()
-            .map(|def| {
-                let own = def.name.to_lowercase();
-                let name = if real.contains(&own) || assigned.contains(&own) {
-                    (1..)
-                        .map(|n| format!("{}_{n}", def.name))
-                        .find(|name| !taken.contains(&name.to_lowercase()))
-                        .unwrap()
-                } else {
-                    def.name.clone()
-                };
-                taken.insert(name.to_lowercase());
-                assigned.insert(name.to_lowercase());
-                name
-            })
-            .collect()
-    }
-
     /// The names of the columns that `query` outputs, which are the columns available to a later
     /// pipeline stage (or to a query using it as a user-defined table). Used by autocompletion.
     pub(crate) fn output_column_names(&self, query: Query) -> Result<Vec<String>, Error> {
-        let user_tables = self.compile_user_tables(&query.definitions.tables, Some(&query))?;
-        let stage = compile_pipeline(
+        let recorder = Recorder::default();
+        let user_tables = compile_user_tables(
             &self.options,
             &self.schema,
-            query,
-            &user_tables.tables,
-            true,
-            &user_tables.reserved,
+            &query.definitions.tables,
+            Some(&query),
+            &recorder,
+            None,
         )?;
+        let cx = Context {
+            options: &self.options,
+            schema: &self.schema,
+            reserved: &user_tables.reserved,
+            recorder: &recorder,
+        };
+        let stage = compile_pipeline(cx, query, &user_tables.tables, true)?;
         Ok(stage.output_names)
     }
 }
 
-/// The compiled user-defined tables of a query (see [`Compiler::compile_user_tables`]).
+/// What every part of a query is compiled with.
+#[derive(Clone, Copy)]
+struct Context<'a> {
+    options: &'a Options,
+    schema: &'a Schema,
+    /// The names that the compiler's own CTEs must not have (see [`ReservedNames`]).
+    reserved: &'a ReservedNames,
+    /// What the compiler reports its name resolutions to, when the query is being traced (see
+    /// [`trace`]).
+    recorder: &'a Recorder,
+}
+
+/// Compiles a whole query — its user-defined tables, and then its pipeline — into the
+/// [`StageOutput`] of its final stage, whose `SELECT` is the whole query's (but for its rendering).
+/// Also returns the user-defined tables.
+///
+/// With `forced`, the query is being traced, and that says which definitions are traced whether or
+/// not the query uses them (see [`Forced`]).
+fn compile_whole(
+    options: &Options,
+    schema: &Schema,
+    query: Query,
+    recorder: &Recorder,
+    forced: Option<Forced>,
+) -> Result<(StageOutput, UserTables), Error> {
+    let roots = forced.map(|forced| TraceRoots {
+        query: Some(&query),
+        forced,
+    });
+    let mut user_tables = compile_user_tables(
+        options,
+        schema,
+        &query.definitions.tables,
+        None,
+        recorder,
+        roots,
+    )?;
+    let cx = Context {
+        options,
+        schema,
+        reserved: &user_tables.reserved,
+        recorder,
+    };
+    let mut final_stage = compile_pipeline(cx, query, &user_tables.tables, false)?;
+
+    // The user-defined-table CTEs must come before any the main query produced, since the main
+    // query references them.
+    let mut ctes = std::mem::take(&mut user_tables.ctes);
+    ctes.append(&mut final_stage.select.ctes);
+    final_stage.select.ctes = ctes;
+
+    // Pagination applies to the result set as a whole, so only the outermost query is limited:
+    // never a user-defined table, an earlier pipeline stage, or a subquery.
+    final_stage.select.limit = options.limit;
+    final_stage.select.offset = options.offset;
+    Ok((final_stage, user_tables))
+}
+
+/// Whether two user-defined tables named `a` and `b` have the same name, under the identifier
+/// resolution of `options`.
+fn same_table_name(options: &Options, a: &str, b: &str) -> bool {
+    let lookup = HashMap::from([(a.to_owned(), ())]);
+    options.resolve_identifier(&lookup, b).is_some()
+}
+
+/// Whether a later definition replaces the user-defined table `defs[index]`: the last definition
+/// of a name is the only one that counts.
+fn is_replaced(options: &Options, defs: &[TableDef], index: usize) -> bool {
+    defs[index + 1..]
+        .iter()
+        .any(|later| same_table_name(options, &later.name, &defs[index].name))
+}
+
+/// Which user-defined tables are traced, when a query is being traced: those that the roots use,
+/// directly or through others. The rest are compiled all the same (so that an error in one is
+/// reported as it is when the query is compiled), but nothing is recorded of them.
+#[derive(Clone, Copy)]
+struct TraceRoots<'q> {
+    /// The query, whose base tables are roots. `None` when only definitions are being traced.
+    query: Option<&'q Query>,
+    /// The definitions that are roots whether or not the query uses them.
+    forced: Forced,
+}
+
+/// Compiles the user-defined tables (`#name = #( ... )`) of a query. Each one becomes a CTE,
+/// plus a synthetic `Table` (named after the definition) representing its output columns, which
+/// another user-defined table, or the query itself, can use as its base table.
+///
+/// The tables can be defined in any order: each is compiled (and its CTE emitted) after the
+/// tables it uses, and otherwise in the order they're written. When a name is defined more than
+/// once, only the last definition counts, everywhere. A table that uses itself, directly or
+/// through others, is an error.
+///
+/// With `needed_by`, only the tables that the query uses (directly or through others) are
+/// compiled. That's for autocompletion, which compiles a query whose other definitions may be
+/// incomplete.
+///
+/// When the query is being traced, `trace_roots` says which of the tables are traced.
+fn compile_user_tables(
+    options: &Options,
+    schema: &Schema,
+    defs: &[TableDef],
+    needed_by: Option<&Query>,
+    recorder: &Recorder,
+    trace_roots: Option<TraceRoots>,
+) -> Result<UserTables, Error> {
+    // The last definition of a name is the only one that counts.
+    let defs: Vec<&TableDef> = defs
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !is_replaced(options, defs, *i))
+        .map(|(_, def)| def)
+        .collect();
+    let lookup: HashMap<String, usize> = defs
+        .iter()
+        .enumerate()
+        .map(|(i, def)| (def.name.clone(), i))
+        .collect();
+    // The user-defined table that a base table refers to, if it refers to one. (A user-defined
+    // table is never in a schema.)
+    let resolve = |name: &TableName| {
+        (!name.has_schema())
+            .then(|| options.resolve_identifier(&lookup, &name.name).copied())
+            .flatten()
+    };
+    // The user-defined tables that each one uses as a base table, and where it names them.
+    let uses: Vec<Vec<(usize, Loc)>> = defs
+        .iter()
+        .map(|def| {
+            base_tables(&def.query)
+                .filter_map(|(name, loc)| resolve(name).map(|i| (i, loc)))
+                .collect()
+        })
+        .collect();
+    let roots: Vec<usize> = match needed_by {
+        None => (0..defs.len()).collect(),
+        Some(query) => base_tables(query)
+            .filter_map(|(name, _)| resolve(name))
+            .collect(),
+    };
+    let mut ordering = Ordering {
+        uses: &uses,
+        done: vec![false; defs.len()],
+        stack: vec![],
+        order: vec![],
+    };
+    for root in roots {
+        if let Err((cycle, loc)) = ordering.visit(root) {
+            let names: Vec<&str> = cycle.iter().map(|&i| defs[i].name.as_str()).collect();
+            let mut error = msg::user_table_defined_in_terms_of_itself(&names);
+            // Within its own definition, a user-defined table's name refers to itself, even
+            // when the schema has a table of that name.
+            if let Some(table) = schema.find_table(options, &TableName::new(names[0])) {
+                error = error.with_hint(msg::user_table_hides_table_hint(
+                    names[0],
+                    &table.written_name(),
+                ));
+            }
+            return Err(error.at(loc));
+        }
+    }
+
+    // When the query is being traced: whether each table is traced, which it is when a root
+    // uses it, directly or through others.
+    let traced: Option<Vec<bool>> = trace_roots.map(|roots| {
+        let mut traced = vec![false; defs.len()];
+        let mut pending: Vec<usize> = roots
+            .query
+            .into_iter()
+            .flat_map(base_tables)
+            .filter_map(|(name, _)| resolve(name))
+            .chain((0..defs.len()).filter(|&i| roots.forced.forces(defs[i].name_loc)))
+            .collect();
+        while let Some(i) = pending.pop() {
+            if !std::mem::replace(&mut traced[i], true) {
+                pending.extend(uses[i].iter().map(|(used, _)| *used));
+            }
+        }
+        traced
+    });
+
+    let cte_names = user_table_cte_names(schema, &defs);
+    let reserved = ReservedNames::new(
+        schema
+            .namespace
+            .tables
+            .keys()
+            .cloned()
+            .chain(cte_names.iter().cloned()),
+    );
+    let cx = Context {
+        options,
+        schema,
+        reserved: &reserved,
+        recorder,
+    };
+    let mut ctes = Vec::with_capacity(ordering.order.len());
+    let mut tables: Vec<Table> = Vec::with_capacity(ordering.order.len());
+    for i in ordering.order {
+        let def = defs[i];
+        let is_traced = traced.as_ref().is_none_or(|traced| traced[i]);
+        let mute = (!is_traced).then(|| recorder.mute());
+        // The tables that this one uses are compiled already, since they come first.
+        let stage = compile_pipeline(cx, def.query.clone(), &tables, true)?;
+        drop(mute);
+        let mut table =
+            build_pipeline_table(def.name.clone(), &stage.output_names, &stage.output_types);
+        if cte_names[i] != def.name {
+            table.cte_name = Some(cte_names[i].clone());
+        }
+        if let Some(columns) = &stage.traced {
+            table.trace = Some(TableTrace::new(
+                Some(DefinitionId::table_definition(def)),
+                columns,
+            ));
+        }
+        tables.push(table);
+        ctes.push(Cte {
+            alias: cte_names[i].clone(),
+            select: stage.select,
+            // User-defined-table CTEs are used as a base table (via `FROM`), not joined, so this
+            // field is never consulted.
+            join_column_name: String::new(),
+        });
+    }
+    Ok(UserTables {
+        ctes,
+        tables,
+        reserved,
+    })
+}
+
+/// The name of each user-defined table's CTE. It's the table's own name, unless a CTE of that
+/// name would hide a table of the current schema (which the SQL may refer to, as in a join), or
+/// has the name of another user-defined table's CTE. Then it's the name followed by `_1`, `_2`,
+/// and so on, whichever is free. Names are compared without regard to case, as DuckDB compares
+/// them. (The compiler's own CTEs, such as `cte0`, avoid these names instead: see
+/// [`ReservedNames`].)
+fn user_table_cte_names(schema: &Schema, defs: &[&TableDef]) -> Vec<String> {
+    let real: HashSet<String> = schema
+        .namespace
+        .tables
+        .keys()
+        .map(|name| name.to_lowercase())
+        .collect();
+    let mut taken: HashSet<String> = real
+        .iter()
+        .cloned()
+        .chain(defs.iter().map(|def| def.name.to_lowercase()))
+        .collect();
+    let mut assigned: HashSet<String> = HashSet::new();
+    defs.iter()
+        .map(|def| {
+            let own = def.name.to_lowercase();
+            let name = if real.contains(&own) || assigned.contains(&own) {
+                (1..)
+                    .map(|n| format!("{}_{n}", def.name))
+                    .find(|name| !taken.contains(&name.to_lowercase()))
+                    .unwrap()
+            } else {
+                def.name.clone()
+            };
+            taken.insert(name.to_lowercase());
+            assigned.insert(name.to_lowercase());
+            name
+        })
+        .collect()
+}
+
+/// The compiled user-defined tables of a query (see [`compile_user_tables`]).
 struct UserTables {
     /// The tables' CTEs, each after those of the tables it uses.
     ctes: Vec<Cte>,
@@ -391,15 +540,14 @@ impl Ordering<'_> {
 /// like a non-final stage), so that the whole result can itself be materialized as a CTE — this is
 /// how a user-defined table is compiled.
 ///
-/// The CTEs that the compiler names for itself avoid the names in `reserved`.
+/// The CTEs that the compiler names for itself avoid the reserved names of `cx`.
 fn compile_pipeline(
-    options: &Options,
-    schema: &Schema,
+    cx: Context,
     query: Query,
     extra_tables: &[Table],
     final_is_cte: bool,
-    reserved: &ReservedNames,
 ) -> Result<StageOutput, Error> {
+    let reserved = cx.reserved;
     let transformations = if query.transformations.is_empty() {
         vec![Transformation::default()]
     } else {
@@ -433,24 +581,14 @@ fn compile_pipeline(
             let members = std::iter::once(first)
                 .chain(std::mem::take(&mut unions))
                 .collect();
-            compile_union(
-                options,
-                schema,
-                members,
-                &query.definitions,
-                extra_tables,
-                is_last,
-                reserved,
-            )?
+            compile_union(cx, members, &query.definitions, extra_tables, is_last)?
         } else {
             compile_stage(
-                options,
-                schema,
+                cx,
                 &synthetic_tables[i - 1],
                 transformation,
                 &query.definitions,
                 is_last,
-                reserved,
             )?
         };
 
@@ -464,11 +602,12 @@ fn compile_pipeline(
                     break name;
                 }
             };
-            synthetic_tables.push(build_pipeline_table(
-                cte_alias.clone(),
-                &stage.output_names,
-                &stage.output_types,
-            ));
+            let mut table =
+                build_pipeline_table(cte_alias.clone(), &stage.output_names, &stage.output_types);
+            if let Some(columns) = &stage.traced {
+                table.trace = Some(TableTrace::new(None, columns));
+            }
+            synthetic_tables.push(table);
             pipeline_ctes.push(Cte {
                 alias: cte_alias,
                 select: stage.select,
@@ -496,7 +635,14 @@ pub(super) fn convert_subquery(query: Query, scope: &mut Scope) -> Result<SqlExp
         return Err(msg::subquery_in_lambda());
     }
     let reserved = scope.reserved_cte_names().clone();
-    let stage = compile_pipeline(scope.options, scope.schema, query, &[], false, &reserved)?;
+    let recorder = scope.recorder().clone();
+    let cx = Context {
+        options: scope.options,
+        schema: scope.schema,
+        reserved: &reserved,
+        recorder: &recorder,
+    };
+    let stage = compile_pipeline(cx, query, &[], false)?;
     // Rendering only reads the dialect from the scope, so rendering the subquery with the enclosing
     // scope is safe and does not disturb the outer query's compilation state.
     let sql = stage.select.render(scope);
@@ -512,26 +658,18 @@ pub(super) fn convert_subquery(query: Query, scope: &mut Scope) -> Result<SqlExp
 /// columns — which name the columns of a SQL `UNION` — take those names as aliases. As in
 /// [`compile_stage`], a non-final stage's columns are all given explicit, unique aliases.
 fn compile_union(
-    options: &Options,
-    schema: &Schema,
+    cx: Context,
     members: Vec<UnionMember>,
     definitions: &Definitions,
     extra_tables: &[Table],
     is_last: bool,
-    reserved: &ReservedNames,
 ) -> Result<StageOutput, Error> {
     let compile_member = |member: UnionMember, is_last: bool| {
-        let base_table = resolve_base_table(options, schema, &member.base_table, extra_tables)
-            .map_err(|err| err.at(member.base_table_loc))?;
-        compile_stage(
-            options,
-            schema,
-            base_table,
-            member.transformation,
-            definitions,
-            is_last,
-            reserved,
-        )
+        let base_table =
+            resolve_base_table(cx.options, cx.schema, &member.base_table, extra_tables)
+                .map_err(|err| err.at(member.base_table_loc))?;
+        trace::record_base_table(cx.recorder, cx.schema, base_table, member.base_table_loc);
+        compile_stage(cx, base_table, member.transformation, definitions, is_last)
     };
     if members.len() == 1 {
         let member = members.into_iter().next().unwrap();
@@ -571,6 +709,11 @@ fn compile_union(
     let output_types = (0..width)
         .map(|i| union_type(outputs.iter().map(|output| &output.output_types[i])))
         .collect();
+    // When the query is being traced, each member describes its columns.
+    let traced: Option<Vec<Vec<OutputColumn>>> = outputs
+        .iter_mut()
+        .map(|output| output.traced.take())
+        .collect();
     let last = outputs.pop().unwrap();
     let mut first = outputs.remove(0);
     // Each column is named by the last member, unless that member leaves it unnamed, in which case
@@ -584,6 +727,8 @@ fn compile_union(
             source.output_names[i].clone()
         })
         .collect();
+    let mut traced =
+        traced.map(|members| trace::union_columns(members, &first.named, &last.named, cx.schema));
     let output_names = if is_last {
         // Only the columns whose names the first member doesn't already give them need aliases.
         for (i, column) in first.select.columns.iter_mut().enumerate() {
@@ -593,7 +738,14 @@ fn compile_union(
         }
         names
     } else {
-        let names = dedupe_names(names);
+        let names = match &mut traced {
+            Some(traced) => {
+                let unique_names = dedupe_names(names.clone());
+                trace::forget_changed_names(traced, &names, &unique_names);
+                unique_names
+            }
+            None => dedupe_names(names),
+        };
         for (column, name) in first.select.columns.iter_mut().zip(&names) {
             column.alias = Some(name.clone());
         }
@@ -610,6 +762,7 @@ fn compile_union(
         named,
         output_types,
         column_annotations,
+        traced,
     })
 }
 
@@ -653,14 +806,18 @@ fn sort_loc(transformation: &Transformation) -> Option<Loc> {
 /// stage's base table. For a non-final stage, every output column is given an explicit alias so
 /// that the resulting CTE has well-defined column names for the next stage to reference.
 fn compile_stage(
-    options: &Options,
-    schema: &Schema,
+    cx: Context,
     base_table: &Table,
     transformation: Transformation,
     definitions: &Definitions,
     is_last: bool,
-    reserved: &ReservedNames,
 ) -> Result<StageOutput, Error> {
+    let Context {
+        options,
+        schema,
+        reserved,
+        recorder,
+    } = cx;
     let Definitions {
         constants,
         functions,
@@ -670,6 +827,7 @@ fn compile_stage(
     } = definitions;
     let mut scope = Scope::build_with_base_table(options, schema, base_table);
     scope.reserve_cte_names(reserved.clone());
+    scope.set_recorder(recorder.clone());
     // The query's definitions are in scope for every stage of the pipeline.
     scope.register_constants(constants.to_vec());
     scope.register_functions(functions.to_vec());
@@ -697,6 +855,7 @@ fn compile_stage(
         let source_alias = scope.get_cte_name(WINDOW_SOURCE_CTE_ALIAS);
         let mut source_scope = Scope::build_with_base_table(options, schema, base_table);
         source_scope.reserve_cte_names(reserved.clone());
+        source_scope.set_recorder(recorder.clone());
         source_scope.register_constants(constants.to_vec());
         source_scope.register_functions(functions.to_vec());
         source_scope.register_custom_comparisons(custom_comparisons.to_vec())?;
@@ -734,6 +893,7 @@ fn compile_stage(
         mut output_names,
         mut named,
         mut output_types,
+        mut traced,
     } = convert_result_columns(transformation.result_columns, &mut scope)?;
     if let Some(window_loc) = scope.compiled_window().filter(|_| !grouping.is_empty()) {
         return Err(msg::window_in_grouped_stage().at(window_loc));
@@ -749,6 +909,9 @@ fn compile_stage(
         columns = expanded;
         output_names = names;
         output_types = types;
+        if traced.is_some() {
+            traced = Some(trace::implicit_columns(base_table, schema));
+        }
     }
 
     select.grouping = grouping;
@@ -764,7 +927,14 @@ fn compile_stage(
     } else {
         // Force an explicit, unique alias on every column of a non-final stage so that the CTE
         // has deterministic column names matching its synthetic table.
-        let names = dedupe_names(output_names);
+        let names = match &mut traced {
+            Some(traced) => {
+                let names = dedupe_names(output_names.clone());
+                trace::forget_changed_names(traced, &output_names, &names);
+                names
+            }
+            None => dedupe_names(output_names),
+        };
         for (column, name) in columns.iter_mut().zip(names.iter()) {
             column.alias = Some(name.clone());
         }
@@ -783,6 +953,7 @@ fn compile_stage(
         named,
         output_types,
         column_annotations,
+        traced,
     })
 }
 
@@ -842,6 +1013,8 @@ struct StageOutput {
     /// for the next stage (see [`build_pipeline_table`]).
     output_types: Vec<ValueType>,
     column_annotations: Vec<Option<AnnotationValue>>,
+    /// When the query is being traced: a description of each output column (see [`trace`]).
+    traced: Option<Vec<OutputColumn>>,
 }
 
 /// Resolves the query's base table by name, checking the user-defined tables in `extra_tables` first
@@ -912,6 +1085,7 @@ fn build_pipeline_table(
         forward_links_to_one: HashMap::new(),
         reverse_links_to_one: HashMap::new(),
         reverse_links_to_many: HashMap::new(),
+        trace: None,
     }
 }
 

@@ -41,6 +41,10 @@ use crate::{
 /// anonymous function call requires temporarily binding its parameters, mirroring how the expression
 /// would actually be compiled.
 pub fn infer_type(expr: &Expr, scope: &mut Scope) -> ValueType {
+    // Inferring a type resolves names only to look at what they are, and not always in the way
+    // that compiling them does. So when the query is being traced, none of it is recorded: what
+    // the expression refers to is recorded when it's compiled.
+    let _mute = scope.recorder().mute();
     match &expr.kind {
         ExprKind::Number(_) => ValueType::Number,
         ExprKind::Date(_) => ValueType::Date,

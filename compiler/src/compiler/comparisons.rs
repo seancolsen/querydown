@@ -395,7 +395,7 @@ fn resolve_custom_comparison(
     let Some((
         PathPart {
             kind: PathPartKind::Column(name),
-            ..
+            loc,
         },
         head_parts,
     )) = parts.split_last()
@@ -418,9 +418,10 @@ fn resolve_custom_comparison(
         }
     };
     // A custom comparison takes the place of a real column of the same name.
-    Ok(scope
-        .get_custom_comparison(table.id, name)
-        .map(|def| (head_parts.to_vec(), def.clone(), table.id)))
+    Ok(scope.get_custom_comparison(table.id, name).map(|def| {
+        scope.record_custom_comparison(*loc, def, table.id, false);
+        (head_parts.to_vec(), def.clone(), table.id)
+    }))
 }
 
 /// If `parts` names a single linked record — a chain of to-one links ending at a table, with no
@@ -448,7 +449,14 @@ fn resolve_linked_record_comparison(
     };
     Ok(scope
         .get_custom_comparison(table.id, LINKED_RECORD_COMPARISON_NAME)
-        .map(|def| (parts.to_vec(), def.clone(), table.id)))
+        .map(|def| {
+            // The comparison isn't named, so the reference to it is implicit: the path to the
+            // record is what uses it.
+            if let Some(last) = parts.last() {
+                scope.record_custom_comparison(last.loc, def, table.id, true);
+            }
+            (parts.to_vec(), def.clone(), table.id)
+        }))
 }
 
 /// Expands a custom comparison: the right-hand side value is bound to the definition's parameter and

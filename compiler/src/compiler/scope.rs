@@ -28,6 +28,7 @@ use super::{
     },
     join_tree::JoinTree,
     paths::{build_cte_select, clarify_path, AggregateExprTemplate, ValueViaCte},
+    trace::{DefinitionId, Recorder, RefTarget},
 };
 
 /// A user definition whose body is being expanded (inlined). Expanding a definition from within its
@@ -115,6 +116,9 @@ pub struct Binding {
     /// Where the bound expression was written. `None` for a constant, which isn't written within
     /// the query: any columns it refers to are those of wherever it's used.
     context: Option<BindingContext>,
+    /// The definition of the constant that this binds. `None` for a parameter or a local
+    /// assignment.
+    definition: Option<DefinitionId>,
 }
 
 /// What a variable is bound to.
@@ -346,11 +350,14 @@ pub struct Scope<'a, 'b> {
     /// The names that the CTEs this scope names must not have. Inherited by spawned scopes, since
     /// the names are reserved throughout the SQL statement.
     reserved_cte_names: ReservedNames,
+    /// What this scope reports its name resolutions to, when the query is being traced. Shared
+    /// with spawned scopes.
+    recorder: Recorder,
     scalar_functions: ScalarFuncMap,
     aggregate_functions: AggregateFuncMap,
     /// Computed columns, defined before the query and keyed by `(table id, column name as written in
     /// the definition)`. The column name is looked up using identifier resolution.
-    computed_columns: HashMap<TableId, HashMap<String, Expr>>,
+    computed_columns: HashMap<TableId, HashMap<String, ComputedColumn>>,
     /// The variables visible to the expression being compiled: the user-defined constants, plus
     /// (while a function or custom comparison is being applied) its parameters and local
     /// assignments. Each maps to an AST expression which is inlined wherever the variable is
@@ -429,6 +436,7 @@ impl<'a, 'b> Scope<'a, 'b> {
             aliases: HashSet::from([base_table.name.to_owned()]),
             cte_naming_index: 0,
             reserved_cte_names: ReservedNames::default(),
+            recorder: Recorder::default(),
             scalar_functions: get_standard_scalar_functions(),
             aggregate_functions: get_standard_aggregate_functions(),
             computed_columns: HashMap::new(),
@@ -462,6 +470,61 @@ impl<'a, 'b> Scope<'a, 'b> {
         &self.reserved_cte_names
     }
 
+    /// Has this scope (and those spawned from it) report what it resolves names to, to `recorder`.
+    /// See [`crate::compiler::trace`].
+    pub fn set_recorder(&mut self, recorder: Recorder) {
+        self.recorder = recorder;
+    }
+
+    /// What this scope reports its name resolutions to. It records nothing unless the query is
+    /// being traced.
+    pub fn recorder(&self) -> &Recorder {
+        &self.recorder
+    }
+
+    /// Records that the variable written at `loc` is the one that `binding` binds, if that's a
+    /// constant. (Nothing is recorded for a parameter or a local assignment.)
+    pub fn record_variable(&self, loc: Loc, binding: &Binding) {
+        if let Some(definition) = binding.definition {
+            self.recorder
+                .record(loc, RefTarget::Definition(definition), false);
+        }
+    }
+
+    /// Records that the name written at `loc` is that of the computed column `name` of the table
+    /// with ID `table_id`, if there is one. The definition is thereby used, so the table that it
+    /// names is recorded too.
+    pub fn record_computed_column(&self, loc: Loc, table_id: TableId, name: &str) {
+        if !self.recorder.is_active() {
+            return;
+        }
+        if let Some(def) = self.get_computed_column_def(table_id, name) {
+            let target = RefTarget::Definition(DefinitionId::computed_column(def));
+            self.recorder.record(loc, target, false);
+            self.recorder
+                .record(def.table_loc, RefTarget::Table(table_id), false);
+        }
+    }
+
+    /// Records that the code at `loc` uses the custom comparison `def` of the table with ID
+    /// `table_id`: by naming it, unless `implicit`. The definition is thereby used, so the table
+    /// that it names is recorded too.
+    pub fn record_custom_comparison(
+        &self,
+        loc: Loc,
+        def: &CustomComparisonDef,
+        table_id: TableId,
+        implicit: bool,
+    ) {
+        if !self.recorder.is_active() {
+            return;
+        }
+        let target = RefTarget::Definition(DefinitionId::custom_comparison(def));
+        self.recorder.record(loc, target, implicit);
+        self.recorder
+            .record(def.table_loc, RefTarget::Table(table_id), false);
+    }
+
     /// Records the query's constant definitions. Like computed columns, the definitions' expressions
     /// are resolved lazily (inlined when referenced), so this does not validate them and definition
     /// order does not matter.
@@ -469,6 +532,7 @@ impl<'a, 'b> Scope<'a, 'b> {
         for constant in constants {
             let binding = Binding {
                 id: self.next_binding_id(),
+                definition: Some(DefinitionId::constant(&constant)),
                 value: Bound::Expr(constant.expr),
                 env: None,
                 context: None,
@@ -534,6 +598,7 @@ impl<'a, 'b> Scope<'a, 'b> {
             value: Bound::Expr(expr),
             env: Some(expr_env),
             context: Some(context),
+            definition: None,
         };
         env.with(name, binding)
     }
@@ -550,6 +615,7 @@ impl<'a, 'b> Scope<'a, 'b> {
             },
             env: None,
             context: Some(self.context()),
+            definition: None,
         };
         env.with(name, binding)
     }
@@ -590,6 +656,9 @@ impl<'a, 'b> Scope<'a, 'b> {
             let Some(binding) = env.lookup(name) else {
                 break;
             };
+            // Whoever looks through a variable uses it, even if they find a literal there and
+            // never compile the variable itself.
+            self.record_variable(expr.loc, &binding);
             let Some(bound) = binding.expr() else {
                 break;
             };
@@ -659,6 +728,9 @@ impl<'a, 'b> Scope<'a, 'b> {
     /// Compiles the expression that `binding` binds to a variable named `name`, which is being
     /// referenced within this scope.
     pub fn convert_binding(&mut self, name: &str, binding: &Binding) -> Result<SqlExpr, Error> {
+        if let Some(definition) = binding.definition {
+            self.recorder.mark_expanded(definition);
+        }
         let expr = match &binding.value {
             Bound::Expr(expr) => expr.clone(),
             Bound::Sql { sql, scope_id, .. } => {
@@ -941,7 +1013,7 @@ impl<'a, 'b> Scope<'a, 'b> {
             self.computed_columns
                 .entry(table.id)
                 .or_default()
-                .insert(computed_column.name, computed_column.expr);
+                .insert(computed_column.name.clone(), computed_column);
         }
         Ok(())
     }
@@ -951,12 +1023,22 @@ impl<'a, 'b> Scope<'a, 'b> {
     /// place of a real column of the same name, so this is consulted before the table's columns
     /// wherever a name written in the query is resolved.
     pub fn get_computed_column(&self, table_id: TableId, column_name: &str) -> Option<&Expr> {
+        self.get_computed_column_def(table_id, column_name)
+            .map(|def| &def.expr)
+    }
+
+    /// Like [`Scope::get_computed_column`], but returns the whole definition.
+    pub fn get_computed_column_def(
+        &self,
+        table_id: TableId,
+        column_name: &str,
+    ) -> Option<&ComputedColumn> {
         self.computed_columns
             .get(&table_id)
             .and_then(|columns| self.options.resolve_identifier(columns, column_name))
             .or_else(|| {
                 self.parent
-                    .and_then(|parent| parent.get_computed_column(table_id, column_name))
+                    .and_then(|parent| parent.get_computed_column_def(table_id, column_name))
             })
     }
 
@@ -1088,6 +1170,7 @@ impl<'a, 'b> Scope<'a, 'b> {
             aliases,
             cte_naming_index: 0,
             reserved_cte_names: self.reserved_cte_names.clone(),
+            recorder: self.recorder.clone(),
             scalar_functions: HashMap::new(),
             aggregate_functions: HashMap::new(),
             computed_columns: HashMap::new(),

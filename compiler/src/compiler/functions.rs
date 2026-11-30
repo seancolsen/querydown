@@ -19,6 +19,7 @@ use crate::{
         paths::{clarify_value_path, AggregateExprTemplate, ClarifiedPath, ClarifiedPathTail},
         scope::{AggregateBan, Env, Expansion, Scope, WindowBan},
         temporal::{now_operand, reconcile, TemporalZone},
+        trace::{DefinitionId, RefTarget},
         typing::infer_type,
     },
     errors::msg::{self, unknown_aggregate_function, unknown_scalar_function},
@@ -97,6 +98,10 @@ fn convert_scalar_call(
     // built-in function added later never changes what a query means.
     let result = if let Some(def) = s.get_user_function(name).cloned() {
         reject_function_args(&e)?;
+        let definition = DefinitionId::function(&def);
+        s.recorder()
+            .record(name_loc, RefTarget::Definition(definition), false);
+        s.recorder().mark_expanded(definition);
         convert_user_function_call(def, e, s)
     } else if let Some(func) = s.get_scalar_function(name) {
         if !TAKE_A_FUNCTION.contains(&name) {

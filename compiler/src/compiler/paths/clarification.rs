@@ -1,9 +1,12 @@
 use std::collections::HashMap;
 
-use querydown_parser::ast::{ConditionSet, PathPart, PathPartKind, TableWithMany};
+use querydown_parser::ast::{ConditionSet, Loc, PathPart, PathPartKind, TableWithMany};
 
 use crate::{
-    compiler::scope::Scope,
+    compiler::{
+        scope::Scope,
+        trace::{DefinitionId, RefTarget},
+    },
     errors::msg,
     schema::{
         chain::{Chain, ChainIntersecting},
@@ -38,23 +41,35 @@ pub enum ClarifiedPathTail {
 /// Resolves a path against the schema, starting from the scope's base table. A path that ends with
 /// a foreign key column is taken to lead to the record that the column refers to.
 pub fn clarify_path(parts: Vec<PathPart>, scope: &Scope) -> Result<ClarifiedPath, Error> {
-    clarify(parts, FinalForeignKey::IsLink, scope)
+    clarify(parts, FinalForeignKey::Link, scope)
+}
+
+/// Like [`clarify_path`], but for a path whose record is about to be used (joined, to list its
+/// columns or to search them), rather than a path whose final foreign key column may only be
+/// read. The two resolve alike. They differ only in what a query being traced records: here, a
+/// foreign key column at the end of the path is followed, so what it refers to is recorded as
+/// used (see [`crate::compiler::trace::Reference`]).
+pub fn clarify_record_path(parts: Vec<PathPart>, scope: &Scope) -> Result<ClarifiedPath, Error> {
+    clarify(parts, FinalForeignKey::FollowedLink, scope)
 }
 
 /// Like [`clarify_path`], but for a path that names a value to be aggregated (`author%distinct`).
 /// A path that ends with a foreign key column is taken to mean the column itself, since a value is
 /// what an aggregate function needs.
 pub fn clarify_value_path(parts: Vec<PathPart>, scope: &Scope) -> Result<ClarifiedPath, Error> {
-    clarify(parts, FinalForeignKey::IsColumn, scope)
+    clarify(parts, FinalForeignKey::Column, scope)
 }
 
 /// How to read a foreign key column at the very end of a path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FinalForeignKey {
     /// As a link to the record it refers to, like a foreign key column anywhere else in a path.
-    IsLink,
+    /// Whether the link is followed is up to whoever asked.
+    Link,
+    /// As a link to the record it refers to, which is followed.
+    FollowedLink,
     /// As a column holding a value.
-    IsColumn,
+    Column,
 }
 
 fn clarify(
@@ -124,7 +139,7 @@ fn clarify(
 /// don't affect the result (such as the letter case of identifiers, when the compiler is configured
 /// to ignore it) don't prevent a match.
 pub fn paths_resolve_alike(a: Vec<PathPart>, b: Vec<PathPart>, scope: &Scope) -> bool {
-    let build = |parts| build_linked_path(parts, FinalForeignKey::IsLink, scope);
+    let build = |parts| build_linked_path(parts, FinalForeignKey::Link, scope);
     let (Ok(a), Ok(b)) = (build(a), build(b)) else {
         return false;
     };
@@ -166,22 +181,40 @@ fn build_linked_path(
     // The computed column that the path has reached, if it has reached one, and the table hosting
     // it: nothing can follow it.
     let mut computed_column: Option<(String, &Table)> = None;
+    // When the query is being traced: what the parts refer to, which is recorded once the whole
+    // path has resolved.
+    let tracing = scope.recorder().is_active();
+    let mut references: Vec<(Loc, RefTarget, bool)> = Vec::new();
+    // The column that the part before referred to as a foreign key, and where that part was
+    // written. Once another part follows it, the path has followed the link to that column.
+    let mut hop: Option<(Reference, Loc)> = None;
+    let follow = |hop: &mut Option<(Reference, Loc)>,
+                  references: &mut Vec<(Loc, RefTarget, bool)>| {
+        if let Some((end, loc)) = hop.take() {
+            references.push((loc, RefTarget::Column(end.table_id, end.column_id), true));
+            references.push((loc, RefTarget::Table(end.table_id), true));
+        }
+    };
     for (index, PathPart { kind, loc }) in parts.into_iter().enumerate() {
         let is_final = index + 1 == part_count;
         if let Some((name, table)) = &computed_column {
             return Err(computed_column_followed(name, table, scope).at(loc));
         }
         let current_table = current_table_opt.ok_or_else(|| msg::no_current_table().at(loc))?;
+        follow(&mut hop, &mut references);
         match kind {
             PathPartKind::Column(column_name) => {
                 // A computed column takes the place of a real column of the same name (even a
                 // link), and ends the path just like a real non-FK column does. Its name is kept as
                 // written, and whatever consumes the path expands the definition (e.g.
                 // `convert_path`, or `build_cte_select` for an aggregated `#` path).
-                if scope
-                    .get_computed_column(current_table.id, &column_name)
-                    .is_some()
-                {
+                if let Some(def) = scope.get_computed_column_def(current_table.id, &column_name) {
+                    if tracing {
+                        let target = RefTarget::Definition(DefinitionId::computed_column(def));
+                        references.push((loc, target, false));
+                        let table = RefTarget::Table(current_table.id);
+                        references.push((def.table_loc, table, false));
+                    }
                     computed_column = Some((column_name.clone(), current_table));
                     current_table_opt = None;
                     final_column_name = Some(column_name);
@@ -196,12 +229,28 @@ fn build_linked_path(
                         msg::col_not_in_table(&column_name, &current_table.written_name()).at(loc),
                     );
                 };
+                if tracing {
+                    if scope.schema.tables.contains_key(&current_table.id) {
+                        let target = RefTarget::Column(current_table.id, column_id);
+                        references.push((loc, target, false));
+                    } else if let Some(trace) = &current_table.trace {
+                        // A column of the result of a stage, or of a user-defined table, that
+                        // takes its name from a column of the database (or a computed column).
+                        let inherited = trace.columns.get(&column_id).and_then(|c| c.inherited);
+                        if let Some(target) = inherited {
+                            references.push((loc, target, false));
+                        }
+                    }
+                }
                 let link = current_table
                     .forward_links_to_one
                     .get(&column_id)
                     .copied()
-                    .filter(|_| !(is_final && final_foreign_key == FinalForeignKey::IsColumn));
+                    .filter(|_| !(is_final && final_foreign_key == FinalForeignKey::Column));
                 if let Some(link) = link {
+                    if tracing {
+                        hop = Some((link.get_end(), loc));
+                    }
                     current_table_opt = scope.schema.tables.get(&link.get_end().table_id);
                     let link = FilteredLink {
                         link: MultiLink::ForwardLinkToOne(link),
@@ -241,6 +290,9 @@ fn build_linked_path(
                 let mut new_chain =
                     get_chain_to_table_with_many(current_table, &table_with_many, reach, scope)
                         .map_err(|err| err.at(loc))?;
+                if tracing {
+                    record_route(&new_chain, &table_with_many, loc, &mut references);
+                }
                 new_chain.set_final_condition_set(condition_set);
                 new_chain.allow_intersecting();
                 if first_to_many_end_table_id.is_none() {
@@ -258,11 +310,43 @@ fn build_linked_path(
             }
         };
     }
+    if final_foreign_key == FinalForeignKey::FollowedLink {
+        follow(&mut hop, &mut references);
+    }
+    if tracing {
+        scope.recorder().record_all(references);
+    }
     Ok(LinkedPath {
         chain: chain_opt,
         column: final_column_name,
         first_to_many_end_table_id,
     })
+}
+
+/// Notes what the `#table` part of a path (written at `loc`) refers to, given the route that it
+/// takes: the table it names, the linking column it names (if it names one), and (implicitly) the
+/// columns that the route's links join on and the tables it passes through.
+fn record_route(
+    route: &Chain<FilteredLink>,
+    part: &TableWithMany,
+    loc: Loc,
+    references: &mut Vec<(Loc, RefTarget, bool)>,
+) {
+    let links = route.get_links();
+    let column = |reference: Reference| RefTarget::Column(reference.table_id, reference.column_id);
+    for (index, link) in links.iter().enumerate() {
+        references.push((loc, column(link.get_start()), true));
+        references.push((loc, column(link.get_end()), true));
+        if index + 1 < links.len() {
+            references.push((loc, RefTarget::Table(link.get_end().table_id), true));
+        }
+    }
+    let target = RefTarget::Table(route.get_ending_table_id());
+    references.push((part.table_loc, target, false));
+    if let (Some(_), Some(last)) = (&part.linking_column, links.last()) {
+        let key = last.link.get_foreign_key_column();
+        references.push((part.linking_column_loc, column(key), false));
+    }
 }
 
 /// The error for a path that goes on past the computed column `name` of `table`, which may hide a

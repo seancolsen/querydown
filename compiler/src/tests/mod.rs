@@ -28,6 +28,7 @@ mod scoped_comparison;
 mod scoped_sorting;
 mod string_literals;
 mod test_utils;
+mod trace;
 
 pub use test_utils::get_test_resource;
 #[cfg(feature = "db-tests")]

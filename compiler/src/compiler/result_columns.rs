@@ -6,7 +6,8 @@ use querydown_parser::ast::*;
 use crate::{
     compiler::{
         aggregate_sorting::contains_local_aggregate,
-        paths::{clarify_path, ClarifiedPathTail},
+        paths::{clarify_record_path, ClarifiedPathTail},
+        trace::{self, ColumnOrigin, DefinitionKind, GlobbedColumn, OutputColumn, RefTarget},
         typing::infer_type,
     },
     errors::msg,
@@ -42,6 +43,9 @@ pub struct ConvertedResultColumns {
     /// The inferred type of each emitted column, positionally aligned with `columns`. Used by query
     /// pipelines to type the columns of the synthetic table that represents a stage's output.
     pub output_types: Vec<ValueType>,
+    /// When the query is being traced: a description of each emitted column, positionally aligned
+    /// with `columns`.
+    pub traced: Option<Vec<OutputColumn>>,
 }
 
 /// The pieces of [`ConvertedResultColumns`] that are built up one result column at a time.
@@ -52,6 +56,8 @@ struct Output {
     output_names: Vec<String>,
     named: Vec<bool>,
     output_types: Vec<ValueType>,
+    /// A description of each column, when the query is being traced (and empty otherwise).
+    traced: Vec<OutputColumn>,
     sorting_stack: SortingStack,
     grouping_stack: GroupingStack,
     /// The first result column that doesn't fit a grouped query (being neither a grouping column
@@ -267,6 +273,7 @@ pub fn convert_result_columns(
         output_names: output.output_names,
         named: output.named,
         output_types: output.output_types,
+        traced: scope.recorder().is_installed().then_some(output.traced),
     })
 }
 
@@ -283,6 +290,14 @@ fn handle_spec(spec: ColumnSpec, output: &mut Output, scope: &mut Scope) -> Resu
         output_name_for_spec(&spec.alias, &spec.expr, output.columns.len());
     let loc = spec.expr.loc;
     let output_type = infer_type(&spec.expr, scope);
+    if scope.recorder().is_installed() {
+        let origin = ColumnOrigin::Spec {
+            loc: spec.loc,
+            annotation_loc: spec.annotation_loc,
+        };
+        let traced = trace::spec_column(&spec.expr, &spec.alias, origin, &output_type, scope);
+        output.traced.push(traced);
+    }
     let expr = convert_expr(spec.expr, scope)?;
     let alias = spec.alias;
     if let Some(sort_spec) = sort {
@@ -306,7 +321,7 @@ fn handle_spec(spec: ColumnSpec, output: &mut Output, scope: &mut Scope) -> Resu
     Ok(())
 }
 
-fn handle_glob(glob: ColumnGlob, output: &mut Output, scope: &mut Scope) -> Result<(), Error> {
+fn handle_glob(mut glob: ColumnGlob, output: &mut Output, scope: &mut Scope) -> Result<(), Error> {
     scope.with_path_prefix(glob.head.clone(), |scope| -> Result<(), Error> {
         for spec in glob.specs.iter() {
             if let Some(ref sort_spec) = spec.column_control.sort {
@@ -324,7 +339,7 @@ fn handle_glob(glob: ColumnGlob, output: &mut Output, scope: &mut Scope) -> Resu
     let (table, table_alias) = if glob.head.is_empty() {
         (scope.get_base_table(), scope.get_base_alias().to_owned())
     } else {
-        let clarified_path = clarify_path(glob.head.clone(), scope)?;
+        let clarified_path = clarify_record_path(glob.head.clone(), scope)?;
         if let Some(tail) = clarified_path.tail {
             let err = match tail {
                 ClarifiedPathTail::Column(col) => msg::column_glob_after_non_fk_column(&col),
@@ -348,11 +363,24 @@ fn handle_glob(glob: ColumnGlob, output: &mut Output, scope: &mut Scope) -> Resu
     let mut grouped_columns: HashSet<usize> = HashSet::new();
     let mut column_aliases: HashMap<usize, String> = HashMap::new();
     let mut column_annotations_map: HashMap<usize, AnnotationValue> = HashMap::new();
+    let tracing = scope.recorder().is_installed();
+    let is_real_table = scope.schema.tables.contains_key(&table.id);
+    // When the query is being traced: for each column that has an adjustment, where the
+    // adjustment and its annotation are written, and whether it has an annotation.
+    let mut adjustments: HashMap<usize, (Loc, Loc, bool)> = HashMap::new();
+    // The glob names none of the columns that it lists, so it refers only to the table.
+    if is_real_table {
+        scope
+            .recorder()
+            .record(glob.loc, RefTarget::Table(table.id), true);
+    }
 
-    for spec in glob.specs {
+    for spec in std::mem::take(&mut glob.specs) {
         if let ExprKind::Path(ref path) = spec.expr.kind {
-            if let Ok(PathPartKind::Column(column_name)) =
-                path.iter().map(|p| &p.kind).exactly_one()
+            if let Ok(PathPart {
+                kind: PathPartKind::Column(column_name),
+                loc: column_loc,
+            }) = path.iter().exactly_one()
             {
                 let column_id = scope
                     .options
@@ -361,6 +389,28 @@ fn handle_glob(glob: ColumnGlob, output: &mut Output, scope: &mut Scope) -> Resu
                     .ok_or_else(|| {
                         msg::col_not_in_table(column_name, &table.written_name()).at(spec.expr.loc)
                     })?;
+                if tracing {
+                    // The adjustment names a column of the table: a real one, or one that the
+                    // stage before (or a user-defined table) named after a real one.
+                    let target = match &table.trace {
+                        _ if is_real_table => Some(RefTarget::Column(table.id, column_id)),
+                        Some(trace) => trace.columns.get(&column_id).and_then(|c| c.inherited),
+                        None => None,
+                    };
+                    if let Some(target) = target {
+                        scope.recorder().record(*column_loc, target, false);
+                    }
+                    // The annotation that applies is the last one, so that's the adjustment to
+                    // know about. Failing an annotation, any adjustment can be given one.
+                    let has_annotation = spec.annotation.is_some();
+                    let superseded = adjustments
+                        .get(&column_id)
+                        .is_some_and(|(_, _, annotated)| *annotated && !has_annotation);
+                    if !superseded {
+                        let entry = (spec.loc, spec.annotation_loc, has_annotation);
+                        adjustments.insert(column_id, entry);
+                    }
+                }
                 if spec.column_control.is_hidden {
                     hidden_columns.insert(column_id);
                 }
@@ -381,6 +431,7 @@ fn handle_glob(glob: ColumnGlob, output: &mut Output, scope: &mut Scope) -> Resu
         let alias = column_aliases.get(&column.id).cloned();
         if !hidden_columns.contains(&column.id) {
             // A computed column takes the place of a real column of the same name, here too.
+            let mut computed_lineage = None;
             let (expr, output_type) = match scope.get_computed_column(table.id, &column.name) {
                 Some(_) => {
                     let mut path = glob.head.clone();
@@ -390,6 +441,13 @@ fn handle_glob(glob: ColumnGlob, output: &mut Output, scope: &mut Scope) -> Resu
                     ));
                     let path = Expr::new(ExprKind::Path(path), glob.loc);
                     let output_type = infer_type(&path, scope);
+                    if tracing {
+                        // The computed column's name isn't written at the glob.
+                        scope
+                            .recorder()
+                            .synthesize(glob.loc, DefinitionKind::ComputedColumn);
+                        computed_lineage = Some(trace::lineage(&path, scope));
+                    }
                     (convert_expr(path, scope)?, output_type)
                 }
                 None => (
@@ -397,6 +455,18 @@ fn handle_glob(glob: ColumnGlob, output: &mut Output, scope: &mut Scope) -> Resu
                     column.r#type.clone(),
                 ),
             };
+            if tracing {
+                let globbed = GlobbedColumn {
+                    alias: alias.clone(),
+                    value_type: output_type.clone(),
+                    adjustment: adjustments
+                        .get(&column.id)
+                        .map(|(loc, annotation_loc, _)| (*loc, *annotation_loc)),
+                    computed: computed_lineage,
+                };
+                let traced = trace::glob_column(&glob, table, column, globbed, scope.schema);
+                output.traced.push(traced);
+            }
             // A glob emits raw table columns, which are not aggregates. In a grouped query each
             // such column must therefore be one of the grouping columns.
             if !grouped_columns.contains(&column.id) {

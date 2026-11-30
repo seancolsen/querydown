@@ -18,9 +18,10 @@ use super::{
         DEFAULT_TEXT_SEARCH_COMPARISON_NAME, VAR_FALSE, VAR_INFINITY, VAR_NOW, VAR_NULL, VAR_TRUE,
     },
     functions::{convert_anonymous_function_call, convert_call},
-    paths::{clarify_path, ClarifiedPathTail},
+    paths::{clarify_path, clarify_record_path, ClarifiedPathTail},
     scope::{Env, Expansion, Scope},
     temporal::{now_operand, reconcile, TemporalZone},
+    trace::{DefinitionKind, RefTarget},
     typing::infer_type,
 };
 
@@ -41,7 +42,7 @@ fn convert_expr_kind(kind: ExprKind, loc: Loc, scope: &mut Scope) -> Result<SqlE
         ExprKind::Duration(d) => Ok(SqlExpr::atom(scope.options.dialect.duration(&d))),
         ExprKind::String(s) => Ok(SqlExpr::atom(scope.options.dialect.quote_string(&s))),
         ExprKind::FormatString(parts) => convert_format_string(parts, scope),
-        ExprKind::Variable(v) => convert_variable(&v, scope),
+        ExprKind::Variable(v) => convert_variable(&v, loc, scope),
         ExprKind::Path(p) => convert_path(p, scope),
         ExprKind::ConditionSet(cs) => convert_condition_set(cs, scope),
         ExprKind::ScopedConditionSet(s) => convert_scoped_condition_set(s, scope),
@@ -111,7 +112,8 @@ fn convert_format_string(
     Ok(strings::concat(args))
 }
 
-fn convert_variable(variable: &str, scope: &mut Scope) -> Result<SqlExpr, Error> {
+/// Compiles the variable named `variable` (without its `@`), which is written at `loc`.
+fn convert_variable(variable: &str, loc: Loc, scope: &mut Scope) -> Result<SqlExpr, Error> {
     let sql = match variable {
         VAR_NOW => now_operand(scope.options.dialect.as_ref()).0,
         VAR_INFINITY => value::infinity(),
@@ -122,7 +124,10 @@ fn convert_variable(variable: &str, scope: &mut Scope) -> Result<SqlExpr, Error>
         // which means what it meant where it was written.
         name => {
             return match scope.lookup_variable(name) {
-                Some(binding) => scope.convert_binding(name, &binding),
+                Some(binding) => {
+                    scope.record_variable(loc, &binding);
+                    scope.convert_binding(name, &binding)
+                }
                 None => Err(msg::unknown_variable(name)),
             };
         }
@@ -180,7 +185,7 @@ pub(super) fn resolve_computed_column(
     let Some((
         PathPart {
             kind: PathPartKind::Column(name),
-            ..
+            loc,
         },
         head_parts,
     )) = parts.split_last()
@@ -203,6 +208,7 @@ pub(super) fn resolve_computed_column(
         }
     };
     // A computed column takes the place of a real column of the same name.
+    scope.record_computed_column(*loc, table.id, name);
     Ok(scope.get_computed_column(table.id, name).map(|expr| {
         let expansion = Expansion::ComputedColumn {
             table_id: table.id,
@@ -368,6 +374,10 @@ fn convert_default_text_search(
         .get_custom_comparison(table_id, DEFAULT_TEXT_SEARCH_COMPARISON_NAME)
         .is_some()
     {
+        // The comparison's name isn't written at the search term.
+        scope
+            .recorder()
+            .synthesize(loc, DefinitionKind::CustomComparison);
         let name = DEFAULT_TEXT_SEARCH_COMPARISON_NAME.to_string();
         let path = vec![PathPart::new(PathPartKind::Column(name), loc)];
         let comparison = Comparison {
@@ -390,6 +400,12 @@ fn convert_default_text_search(
     text_columns.sort_by_key(|(id, _)| *id);
     if text_columns.is_empty() {
         return Err(msg::no_default_text_search_columns(&table_name));
+    }
+    // The search names no columns, so it refers only to the table (if it's one of the database).
+    if scope.schema.tables.contains_key(&table_id) {
+        scope
+            .recorder()
+            .record(loc, RefTarget::Table(table_id), true);
     }
     let table_alias = match chain_to_table {
         Some(chain) => scope.join_chain_to_one(&chain),
@@ -424,7 +440,7 @@ fn get_prefix_table<'a>(scope: &'a Scope) -> Result<(&'a Table, Option<Chain<Lin
     // the query, and another within the definition of a computed column used inside it), so its
     // first and last parts don't delimit anything. The innermost scope's path is what's at fault.
     let prefix_loc = scope.scoped_path_loc;
-    let clarified = clarify_path(scope.path_prefix.clone(), scope)?;
+    let clarified = clarify_record_path(scope.path_prefix.clone(), scope)?;
     match (clarified.head, clarified.tail) {
         (Some(chain_to_one), None) => {
             let table = scope

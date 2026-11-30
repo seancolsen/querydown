@@ -1,4 +1,5 @@
 pub mod chain;
+pub(crate) mod edit;
 pub mod links;
 pub mod primitive_schema;
 
@@ -6,10 +7,11 @@ use std::collections::{
     hash_map::Entry::{Occupied, Vacant},
     HashMap,
 };
+use std::rc::Rc;
 
 use querydown_parser::ast;
 
-use crate::{errors::msg, Error, Options};
+use crate::{compiler::trace::TableTrace, errors::msg, Error, Options};
 
 use self::{
     links::{
@@ -102,6 +104,46 @@ impl Schema {
         )))
     }
 
+    /// The column of `table` that `name` refers to, matched with the identifier resolution of
+    /// `options`. (This is a real column: a computed column that takes its place is something
+    /// that only a query knows about.)
+    #[allow(dead_code)] // Until the analysis of code uses it (see `compiler::trace`).
+    pub(crate) fn find_column<'t>(
+        &self,
+        options: &Options,
+        table: &'t Table,
+        name: &str,
+    ) -> Option<&'t Column> {
+        options
+            .resolve_identifier(&table.column_lookup, name)
+            .and_then(|id| table.columns.get(id))
+    }
+
+    /// The schema that `path` refers to (its names, outermost first), matching each name with the
+    /// identifier resolution of `options`: the names as the database spells them, or `None` if no
+    /// table is in such a schema or in one nested within it. An empty path is the current schema.
+    #[allow(dead_code)] // Until the analysis of code uses it (see `compiler::trace`).
+    pub(crate) fn find_schema(&self, options: &Options, path: &[String]) -> Option<Vec<String>> {
+        let mut namespace = &self.namespace;
+        let mut names = Vec::with_capacity(path.len());
+        for name in path {
+            let keys: HashMap<String, &String> = namespace
+                .schemas
+                .keys()
+                .map(|key| (key.clone(), key))
+                .collect();
+            let key = *options.resolve_identifier(&keys, name)?;
+            names.push(key.clone());
+            namespace = &namespace.schemas[key];
+        }
+        Some(names)
+    }
+
+    /// The column with ID `column_id` of the table with ID `table_id`.
+    pub(crate) fn column(&self, table_id: TableId, column_id: ColumnId) -> Option<&Column> {
+        self.tables.get(&table_id)?.columns.get(&column_id)
+    }
+
     pub fn get_ideal_alias_for_link_to_one(&self, link: &LinkToOne) -> &str {
         // The `unwrap` calls within this fn are safe because we know all links within the schema
         // are valid.
@@ -161,6 +203,10 @@ pub struct Table {
     pub reverse_links_to_one: HashMap<TableId, Vec<ReverseLinkToOne>>,
     /// Keys are ending table ids in the other table
     pub reverse_links_to_many: HashMap<TableId, Vec<ReverseLinkToMany>>,
+    /// For a table that isn't in the database, when the query is being traced: what is known of
+    /// where the table and its columns come from (see [`crate::compiler::trace`]). `None` for a
+    /// table of the database, and whenever a query is only being compiled.
+    pub(crate) trace: Option<Rc<TableTrace>>,
 }
 
 impl Table {
@@ -319,6 +365,7 @@ fn make_table(id: TableId, primitive_table: PrimitiveTable) -> Table {
         forward_links_to_one: HashMap::new(),
         reverse_links_to_one: HashMap::new(),
         reverse_links_to_many: HashMap::new(),
+        trace: None,
     }
 }
 
