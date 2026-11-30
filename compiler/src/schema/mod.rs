@@ -149,6 +149,10 @@ pub struct Table {
     /// The names of the schema the table is in, outermost first. Empty for a table in the current
     /// schema, and for a table that isn't in the database (e.g. the result of a pipeline stage).
     pub schema: Vec<String>,
+    /// For a table that isn't in the database (the result of a user-defined table), the name of the
+    /// CTE that the SQL reads its rows from, when that isn't `name`. The rows are still addressed
+    /// by `name`, as the CTE's alias.
+    pub cte_name: Option<String>,
     pub columns: HashMap<ColumnId, Column>,
     pub column_lookup: HashMap<ColumnName, ColumnId>,
     /// Keys are starting column ids in this table
@@ -309,6 +313,7 @@ fn make_table(id: TableId, primitive_table: PrimitiveTable) -> Table {
         id,
         name: primitive_table.name,
         schema: primitive_table.schema.0,
+        cte_name: None,
         columns,
         column_lookup,
         forward_links_to_one: HashMap::new(),

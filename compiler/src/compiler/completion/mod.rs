@@ -271,16 +271,42 @@ impl Compiler {
         match &found.target {
             Target::Nothing => vec![],
             Target::BaseTable => {
+                // Each user-defined table once, since the last definition of a name is the one that
+                // counts.
+                let same_name = |a: &str, b: &str| {
+                    let lookup = HashMap::from([(a.to_owned(), ())]);
+                    self.options.resolve_identifier(&lookup, b).is_some()
+                };
+                let mut user_tables: Vec<&str> = vec![];
+                for def in definitions.tables.iter().rev() {
+                    if defined(&def.name) && !user_tables.iter().any(|t| same_name(t, &def.name)) {
+                        user_tables.push(&def.name);
+                    }
+                }
+                user_tables.reverse();
+                // A user-defined table takes the place of a table of the current schema of the
+                // same name (even within its own definition, where neither is offered).
+                let user_names: HashMap<String, ()> = user_tables
+                    .iter()
+                    .map(|name| (name.to_string(), ()))
+                    .collect();
                 let mut items = self.table_items(None);
+                items.retain(|item| {
+                    let in_current_schema = self.schema.namespace.tables.contains_key(&item.label);
+                    !in_current_schema
+                        || self
+                            .options
+                            .resolve_identifier(&user_names, &item.label)
+                            .is_none()
+                });
                 items.extend(
-                    definitions
-                        .tables
-                        .iter()
-                        .filter(|def| defined(&def.name))
-                        .map(|def| CompletionItem {
+                    user_tables
+                        .into_iter()
+                        .filter(|name| found.excluded.as_deref() != Some(*name))
+                        .map(|name| CompletionItem {
                             detail: Some("user-defined table".to_string()),
                             boost: 1,
-                            ..item(&def.name, CompletionKind::Table)
+                            ..item(name, CompletionKind::Table)
                         }),
                 );
                 items

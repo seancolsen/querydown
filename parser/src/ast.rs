@@ -352,8 +352,6 @@ pub struct Definitions {
 #[derive(Debug, Clone, PartialEq)]
 pub struct TableDef {
     pub name: String,
-    /// Where the table was named (the `#name` before the `=`).
-    pub name_loc: Loc,
     pub query: Query,
 }
 

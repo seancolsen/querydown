@@ -499,18 +499,32 @@ pub fn compare_range_without_eq() -> Error {
     Error::compile("Range comparison must use the `:` operator.")
 }
 
-pub fn user_table_defined_twice(name: &str) -> Error {
-    Error::compile(format!(
-        "The user-defined table `#{name}` is defined more than once."
-    ))
-    .with_hint("Give each user-defined table a name of its own.")
+/// A user-defined table that uses itself as a base table, directly or through other user-defined
+/// tables. `cycle` names the tables of the cycle, starting with the one that's used again.
+pub fn user_table_defined_in_terms_of_itself(cycle: &[&str]) -> Error {
+    let mut message = format!(
+        "The user-defined table `#{}` is defined in terms of itself.",
+        cycle[0]
+    );
+    if cycle.len() > 1 {
+        let path: Vec<String> = cycle
+            .iter()
+            .chain(std::iter::once(&cycle[0]))
+            .map(|name| format!("`#{name}`"))
+            .collect();
+        message.push_str(&format!(" (The cycle is {}.)", path.join(" → ")));
+    }
+    Error::compile(message)
 }
 
-pub fn user_table_named_like_a_table(name: &str) -> Error {
-    Error::compile(format!(
-        "The user-defined table `#{name}` has the name of a table in the schema, which it would hide."
-    ))
-    .with_hint("Give the user-defined table a name of its own.")
+/// The hint for a user-defined table that's defined in terms of itself, when it has the name of a
+/// table of the schema.
+pub fn user_table_hides_table_hint(name: &str, table: &str) -> String {
+    format!(
+        "The user-defined table `#{name}` takes the place of the table `{table}` of the schema, \
+         even within its own definition. To use the real table, give the user-defined table another \
+         name."
+    )
 }
 
 pub fn computed_column_unknown_table(table_name: &str) -> Error {

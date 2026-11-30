@@ -363,7 +363,7 @@ fn build_distinct_list_select(
     mode: ListMode,
     scope: &mut Scope,
 ) -> Result<ValueViaCte, Error> {
-    let inner_alias = scope.get_alias(DISTINCT_VALUES_CTE_ALIAS);
+    let inner_alias = scope.get_cte_name(DISTINCT_VALUES_CTE_ALIAS);
     inner.columns.push(Column::new(
         value.clone(),
         Some(DISTINCT_VALUE_COLUMN_ALIAS.to_owned()),

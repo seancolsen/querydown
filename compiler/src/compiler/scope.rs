@@ -309,6 +309,25 @@ pub enum WindowBan {
     FunctionArg,
 }
 
+/// The names that the compiler's own CTEs (`cte0`, `pipe0`, and the like) must not have, since a CTE
+/// of that name would hide something else that the SQL refers to by name: a table of the current
+/// schema, or the CTE of a user-defined table. Names are compared without regard to case, since
+/// DuckDB compares them that way even when they're quoted.
+#[derive(Debug, Clone, Default)]
+pub struct ReservedNames(Rc<HashSet<String>>);
+
+impl ReservedNames {
+    pub fn new(names: impl IntoIterator<Item = String>) -> Self {
+        ReservedNames(Rc::new(
+            names.into_iter().map(|name| name.to_lowercase()).collect(),
+        ))
+    }
+
+    pub fn contains(&self, name: &str) -> bool {
+        self.0.contains(&name.to_lowercase())
+    }
+}
+
 pub struct Scope<'a, 'b> {
     /// Identifies this scope among all those compiling the query (see [`BindingContext`]).
     id: usize,
@@ -324,6 +343,9 @@ pub struct Scope<'a, 'b> {
     pub path_prefix: Vec<PathPart>,
     aliases: HashSet<String>,
     cte_naming_index: usize,
+    /// The names that the CTEs this scope names must not have. Inherited by spawned scopes, since
+    /// the names are reserved throughout the SQL statement.
+    reserved_cte_names: ReservedNames,
     scalar_functions: ScalarFuncMap,
     aggregate_functions: AggregateFuncMap,
     /// Computed columns, defined before the query and keyed by `(table id, column name as written in
@@ -406,6 +428,7 @@ impl<'a, 'b> Scope<'a, 'b> {
             path_prefix: vec![],
             aliases: HashSet::from([base_table.name.to_owned()]),
             cte_naming_index: 0,
+            reserved_cte_names: ReservedNames::default(),
             scalar_functions: get_standard_scalar_functions(),
             aggregate_functions: get_standard_aggregate_functions(),
             computed_columns: HashMap::new(),
@@ -426,6 +449,17 @@ impl<'a, 'b> Scope<'a, 'b> {
             base_alias_used: Cell::new(false),
             stand_in: None,
         }
+    }
+
+    /// Reserves `names`, so that no CTE that this scope (or one spawned from it) names has one of
+    /// them. See [`ReservedNames`].
+    pub fn reserve_cte_names(&mut self, names: ReservedNames) {
+        self.reserved_cte_names = names;
+    }
+
+    /// The names that this scope's CTEs must not have.
+    pub fn reserved_cte_names(&self) -> &ReservedNames {
+        &self.reserved_cte_names
     }
 
     /// Records the query's constant definitions. Like computed columns, the definitions' expressions
@@ -1053,6 +1087,7 @@ impl<'a, 'b> Scope<'a, 'b> {
             path_prefix: vec![],
             aliases,
             cte_naming_index: 0,
+            reserved_cte_names: self.reserved_cte_names.clone(),
             scalar_functions: HashMap::new(),
             aggregate_functions: HashMap::new(),
             computed_columns: HashMap::new(),
@@ -1293,11 +1328,29 @@ impl<'a, 'b> Scope<'a, 'b> {
         }
     }
 
+    /// Like [`Scope::get_alias`], but for the name of a CTE, which also avoids the
+    /// [reserved names](ReservedNames).
+    pub fn get_cte_name(&mut self, ideal_name: &str) -> String {
+        let mut suffix_index: usize = 0;
+        loop {
+            let name = if suffix_index == 0 {
+                ideal_name.to_owned()
+            } else {
+                format!("{}_{}", ideal_name, suffix_index)
+            };
+            if !self.aliases.contains(&name) && !self.reserved_cte_names.contains(&name) {
+                self.aliases.insert(name.clone());
+                return name;
+            }
+            suffix_index += 1;
+        }
+    }
+
     fn get_cte_alias(&mut self) -> String {
         loop {
             let alias = format!("{}{}", CTE_ALIAS_PREFIX, self.cte_naming_index);
             self.cte_naming_index += 1;
-            if !self.aliases.contains(&alias) {
+            if !self.aliases.contains(&alias) && !self.reserved_cte_names.contains(&alias) {
                 self.aliases.insert(alias.clone());
                 return alias;
             }

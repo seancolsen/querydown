@@ -1818,7 +1818,7 @@ rn:1 $id $title $project
 
 ## Variables
 
-Definitions give names to values, computations, conditions, and whole queries. They all go at the start, before the base table, and the query after them can use what they define. Most of them can come in [any order](#order-of-definitions). An application that embeds Querydown can also supply definitions of its own ahead of each query.
+Definitions give names to values, computations, conditions, and whole queries. They all go at the start, before the base table, and the query after them can use what they define. They can come in [any order](#order-of-definitions). An application that embeds Querydown can also supply definitions of its own ahead of each query.
 
 ### User-defined constants
 
@@ -1909,7 +1909,8 @@ functions before the aggregate function: see
 [aggregating a computed value](#aggregating-a-computed-value).
 
 A computed column can have the name of a real column of its table, and then takes the place of the
-real column: see [hiding a built-in function or a column](#hiding-a-built-in-function-or-a-column).
+real column: see
+[hiding a built-in function, a column, or a table](#hiding-a-built-in-function-a-column-or-a-table).
 
 ### User-defined functions
 
@@ -1927,7 +1928,7 @@ function: you can apply it with a pipe (`value|name`), possibly with more argume
 (`value|name(extra)`), where the piped-in value is the first argument. When applied, the
 arguments are bound to the parameters and the body is **inlined** into the generated SQL. A
 function named like a built-in function takes its place: see
-[hiding a built-in function or a column](#hiding-a-built-in-function-or-a-column).
+[hiding a built-in function, a column, or a table](#hiding-a-built-in-function-a-column-or-a-table).
 
 Although the body is inlined, each piece of it keeps the meaning it had where it was written:
 
@@ -2056,7 +2057,7 @@ A few more things to know:
   definition uses `@x` within `#comments{ }`.
 - A custom comparison can have the name of a real column of its table. It then takes the place of
   the real column on the left-hand side of a comparison: see
-  [hiding a built-in function or a column](#hiding-a-built-in-function-or-a-column).
+  [hiding a built-in function, a column, or a table](#hiding-a-built-in-function-a-column-or-a-table).
 
 ### Linked record comparisons
 
@@ -2128,21 +2129,26 @@ defined with `#name = #( query )`.
 #project_months issue_count:>=10 $project \g $%count
 ```
 
-- The name can be the base table of the query, or of a later user-defined table.
-- Each user-defined table needs a name of its own, which no other user-defined table has, and which
-  isn't the name of a table in the schema. Otherwise the compiler reports an error, as the table
-  would hide the other one.
+- The name can be the base table of the query, or of any other user-defined table, whether it's
+  defined before that table or [after it](#order-of-definitions). It can't be the base table of its
+  own query, even through other user-defined tables, as it would be defined in terms of itself.
+- The name can be any name, including that of a table in the schema, which the user-defined table
+  then takes the place of: see
+  [hiding a built-in function, a column, or a table](#hiding-a-built-in-function-a-column-or-a-table).
 - The result columns of the inner query are the columns of the table.
 - As with the result of a [pipeline](#pipeline-of-multiple-queries) stage, those columns have no
   relationships, and only the dates, datetimes, and durations among them keep their types.
-- A user-defined table compiles to a common table expression (CTE).
-- The query within `#( )` doesn't see the definitions outside it, apart from the user-defined tables
-  before it: see [queries in definitions](#queries-in-definitions).
+- A user-defined table compiles to a common table expression (CTE) of the same name, unless that
+  name would clash with another in the SQL, such as that of a table the query joins. The CTE then
+  has a name of its own, such as `users_1`, and the query still refers to its rows by the name you
+  gave.
+- The query within `#( )` doesn't see the definitions outside it, apart from the other user-defined
+  tables: see [queries in definitions](#queries-in-definitions).
 
 ### Order of definitions
 
-Apart from [user-defined tables](#user-defined-tables), definitions can come in any order. A
-constant, function, computed column, or custom comparison can use one that's defined after it.
+Definitions can come in any order. A constant, function, computed column, custom comparison, or
+[user-defined table](#user-defined-tables) can use one that's defined after it.
 
 > Show each user, along with whether they are old enough to buy alcohol
 
@@ -2156,12 +2162,12 @@ Here `can_purchase_alcohol` uses the `age` computed column, which is defined aft
 means the same with the definitions the other way around, as they are in the
 [computed columns](#computed-columns) example.
 
-A user-defined table is the exception: it can use only the user-defined tables before it, as its
-base table.
+The same goes for user-defined tables: one can use another that's defined after it as its base
+table.
 
-> Attempt to count the issues of each project, using a user-defined table that's defined later
+> Show the projects that have at least 10 issues
 
-```qd error
+```qd
 #busy_projects = #( #project_issues issue_count:>=10 $project )
 #project_issues = #( #issues $project \g $%count -> issue_count )
 #busy_projects $*
@@ -2184,9 +2190,9 @@ query: even in the definitions written before it.
 Here `@recent` uses the second definition of `@cutoff`, `1m`, even though it's written between the
 two.
 
-The same goes for functions, computed columns, and custom comparisons, including a table's
-[default text search](#configuring-the-default-text-search). A user-defined table can't be defined
-again, though: [each one needs a name of its own](#user-defined-tables). An application that supplies
+The same goes for functions, computed columns, custom comparisons (including a table's
+[default text search](#configuring-the-default-text-search)), and
+[user-defined tables](#user-defined-tables). An application that supplies
 definitions [ahead of each query](./setup/rust.md#supply-definitions-for-your-users) puts them before
 yours, so a definition of yours replaces the application's definition of the same name.
 
@@ -2214,20 +2220,24 @@ Each kind of definition has names of its own.
   comparison is used on the left-hand side of a comparison (`size:big`), and the computed column
   everywhere else (`$size`).
 
-A definition can also have the name of a built-in function, or of a real column of its table. It
-then takes the place of that function or column: see
-[hiding a built-in function or a column](#hiding-a-built-in-function-or-a-column).
+A definition can also have the name of a built-in function, or of a real column of its table, and a
+user-defined table can have the name of a table in the schema. It then takes the place of that
+function, column, or table: see
+[hiding a built-in function, a column, or a table](#hiding-a-built-in-function-a-column-or-a-table).
 
-### Hiding a built-in function or a column
+### Hiding a built-in function, a column, or a table
 
-A definition named like something that's built in takes its place, wherever the query uses the
-name:
+A definition named like something that's built in, or that's in your database, takes its place,
+wherever the query uses the name:
 
 - A function named like a [built-in function](./functions.md) takes the place of the built-in one,
   whether it's applied with a pipe (`value|name`) or [called](#function-calling) (`@@name(value)`).
 - A computed column named like a real column of its table takes the place of the real column.
 - A custom comparison named like a real column of its table takes the place of the real column on
   the left-hand side of a comparison.
+- A [user-defined table](#user-defined-tables) named like a table in the schema takes the place of
+  the table wherever the name is written as a base table: of the query, of a query of a
+  [union](#union-of-multiple-queries), or of another user-defined table's query.
 
 > Show every user, with their email address left out
 
@@ -2236,8 +2246,15 @@ name:
 #users $*
 ```
 
-This way, a function added to Querydown, or a column added to your database, never changes what an
-existing query means: the query's own definition still counts.
+> Find the teams with more than 5 members, using a user-defined table named like the table of teams
+
+```qd
+#teams = #( #users $team \g $%count -> members )
+#teams members:>5 $team
+```
+
+This way, a function added to Querydown, or a column or table added to your database, never changes
+what an existing query means: the query's own definition still counts.
 
 A few more things to know:
 
@@ -2251,10 +2268,14 @@ A few more things to know:
 - The SQL that the compiler writes for itself, such as the joins of a path, still uses the real
   columns. So does the [default text search](#default-text-search), which searches every text
   column of the table, unless you [configure it](#configuring-the-default-text-search).
+- A user-defined table hides a table only as a base table. A path still leads to the table in the
+  schema, since that's where the relationship goes: with `#users = #( … )`,
+  `#issues $author.username` is the username of each issue's author, from the table `users`.
 - Aggregate functions (`%name`) and window functions are never hidden, since a user-defined
   function can't be applied with `%`.
 - A name written in the query refers to the definition whenever it resolves to the definition's
-  name. So with [flexible identifiers](#flexible-identifiers), `#users.Email` hides `email`.
+  name. So with [flexible identifiers](#flexible-identifiers), `#users.Email` hides `email`, and
+  `#Users = #( … )` hides the table `users`.
 - The [built-in constants](#built-in-constants), such as `@now`, are the exception: a constant
   named like one of them is ignored.
 
@@ -2269,6 +2290,19 @@ it hides. It would be defined in terms of itself, which is an error:
 ```
 
 Give the definition another name instead, such as `#issues.loud_title = title|uppercase`.
+
+The same goes for a user-defined table, whose query can't use the table it hides:
+
+> Attempt to show the titles of the open issues, using a user-defined table named like the table of issues
+
+```qd error
+#issues = #( #issues status:open $* )
+#issues $title
+```
+
+Give the user-defined table another name instead, such as `#open_issues`. A table of the current
+schema has no other way to be written, such as with the name of its schema, so while a user-defined
+table hides it, a query can reach it only through a path.
 
 ### Names within a function
 
@@ -2295,8 +2329,8 @@ languages.
 A query written within `#( )`, whether for a
 [constant](#defining-a-constant-using-the-result-of-a-query) or for a
 [user-defined table](#user-defined-tables), doesn't see the constants, functions, computed columns,
-or custom comparisons outside it. (A user-defined table's query can still use the user-defined tables
-before it as its base table.) If the query needs a definition, write it again, at the start of the
+or custom comparisons outside it. (A user-defined table's query can still use the other user-defined
+tables as its base table.) If the query needs a definition, write it again, at the start of the
 query within the `#( )`:
 
 > Find the issues that user 1234 created before they first commented

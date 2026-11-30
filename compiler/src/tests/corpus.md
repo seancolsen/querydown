@@ -8393,7 +8393,7 @@ LIMIT 5;
 
 ## User-defined tables
 
-A user-defined table, written as `#name = #( query )` before the base table, names a subquery that compiles to a CTE. The name can then be used as the base table of the query, or of a later user-defined table.
+A user-defined table, written as `#name = #( query )` before the base table, names a subquery that compiles to a CTE. The name can then be used as the base table of the query, or of any other user-defined table.
 
 ### User-defined table as a base table
 
@@ -8457,6 +8457,364 @@ WITH
 SELECT
   "b"."project"
 FROM "b";
+```
+
+### User-defined table used before it's defined
+
+> User-defined tables can come in any order. Here `busy` uses `project_issues`, which is defined after it, so its CTE comes after `project_issues`'s.
+
+```qd
+#busy = #(
+  #project_issues n:>=10 $project
+)
+#project_issues = #(
+  #issues $project \g $%count -> n
+)
+#busy $project
+```
+
+```sql
+WITH
+  "project_issues" AS (
+    SELECT
+      "issues"."project" AS "project",
+      count(*) AS "n"
+    FROM "issues"
+    GROUP BY "issues"."project"
+  ),
+  "busy" AS (
+    SELECT
+      "project_issues"."project" AS "project"
+    FROM "project_issues"
+    WHERE
+      "project_issues"."n" >= 10
+  )
+SELECT
+  "busy"."project"
+FROM "busy";
+```
+
+### User-defined table defined twice
+
+> When a user-defined table is defined twice, the last definition counts, and the other one isn't compiled.
+
+```qd
+#t = #(
+  #issues $id
+)
+#t = #(
+  #issues $title
+)
+#t $title
+```
+
+```sql
+WITH
+  "t" AS (
+    SELECT
+      "issues"."title" AS "title"
+    FROM "issues"
+  )
+SELECT
+  "t"."title"
+FROM "t";
+```
+
+### User-defined table named like a table of the schema
+
+> A CTE named `users` would hide the table `users` from the join, so the user-defined table's CTE has another name.
+
+```qd
+#users = #(
+  #issues $author \g $%count -> n
+)
+#issues $author.username $title
+```
+
+```sql
+WITH
+  "users_1" AS (
+    SELECT
+      "issues"."author" AS "author",
+      count(*) AS "n"
+    FROM "issues"
+    GROUP BY "issues"."author"
+  )
+SELECT
+  "users"."username",
+  "issues"."title"
+FROM "issues"
+LEFT JOIN "users" ON
+  "issues"."author" = "users"."id";
+```
+
+### User-defined table taking the place of a table of the schema
+
+> As a base table, `users` is the user-defined table, which the query reads from under its own name.
+
+```qd
+#users = #(
+  #issues $author \g $%count -> n
+)
+#users n:>5 $author
+```
+
+```sql
+WITH
+  "users_1" AS (
+    SELECT
+      "issues"."author" AS "author",
+      count(*) AS "n"
+    FROM "issues"
+    GROUP BY "issues"."author"
+  )
+SELECT
+  "users"."author"
+FROM "users_1" AS "users"
+WHERE
+  "users"."n" > 5;
+```
+
+### User-defined table taking the place of a table of the schema, filtered on a window function
+
+> The CTE that computes the window function reads from the user-defined table under its own name too.
+
+```qd
+#issues = #(
+  #projects $id $name
+)
+#issues %%(name\sd)%row_number:1 $id
+```
+
+```sql
+WITH
+  "issues_1" AS (
+    SELECT
+      "projects"."id" AS "id",
+      "projects"."name" AS "name"
+    FROM "projects"
+  ),
+  "qdwin_src" AS (
+    SELECT
+      "issues"."id",
+      "issues"."name",
+      row_number() OVER (ORDER BY "issues"."name" DESC NULLS LAST) AS "qdwin0"
+    FROM "issues_1" AS "issues"
+  )
+SELECT
+  "issues"."id"
+FROM "qdwin_src" AS "issues"
+WHERE
+  "issues"."qdwin0" = 1;
+```
+
+### User-defined table named like a table of the schema, but for case (DuckDB)
+
+```toml options
+dialect = "duckdb"
+```
+
+> DuckDB compares names without regard to case, even when they're quoted, so a CTE named `Users` would hide the table `users`.
+
+```qd
+#Users = #(
+  #issues $author \g $%count -> n
+)
+#issues $author.username $title
+```
+
+```sql
+WITH
+  "Users_1" AS (
+    SELECT
+      "issues"."author" AS "author",
+      count(*) AS "n"
+    FROM "issues"
+    GROUP BY "issues"."author"
+  )
+SELECT
+  "users"."username",
+  "issues"."title"
+FROM "issues"
+LEFT JOIN "users" ON
+  "issues"."author" = "users"."id";
+```
+
+### User-defined table named like a CTE of the compiler
+
+> The compiler names its own CTEs `cte0`, `cte1`, and so on. They skip the name of a user-defined table.
+
+```qd
+#cte0 = #(
+  #issues $id
+)
+#projects $id $#issues -> n
+```
+
+```sql
+WITH
+  "cte0" AS (
+    SELECT
+      "issues"."id" AS "id"
+    FROM "issues"
+  ),
+  "cte1" AS (
+    SELECT
+      "issues"."project" AS "pk",
+      count(*) AS "v1"
+    FROM "issues"
+    GROUP BY "issues"."project"
+  )
+SELECT
+  "projects"."id",
+  COALESCE("cte1"."v1", 0) AS "n"
+FROM "projects"
+LEFT JOIN "cte1" ON
+  "projects"."id" = "cte1"."pk";
+```
+
+### User-defined table named like a pipeline stage
+
+> The CTEs for the stages of a pipeline skip the name of a user-defined table too.
+
+```qd
+#pipe0 = #(
+  #issues $id
+)
+#pipe0 $id ~~~ $id
+```
+
+```sql
+WITH
+  "pipe0" AS (
+    SELECT
+      "issues"."id" AS "id"
+    FROM "issues"
+  ),
+  "pipe1" AS (
+    SELECT
+      "pipe0"."id" AS "id"
+    FROM "pipe0"
+  )
+SELECT
+  "pipe1"."id"
+FROM "pipe1";
+```
+
+### User-defined table named like a pipeline stage of another user-defined table
+
+> Within `t`'s CTE, a CTE named `pipe0` would hide the user-defined table `pipe0` that `t` reads from.
+
+```qd
+#pipe0 = #(
+  #issues $id
+)
+#t = #(
+  #pipe0 $id ~~~ $id
+)
+#t $id
+```
+
+```sql
+WITH
+  "pipe0" AS (
+    SELECT
+      "issues"."id" AS "id"
+    FROM "issues"
+  ),
+  "t" AS (
+    WITH
+      "pipe1" AS (
+        SELECT
+          "pipe0"."id" AS "id"
+        FROM "pipe0"
+      )
+    SELECT
+      "pipe1"."id" AS "id"
+    FROM "pipe1"
+  )
+SELECT
+  "t"."id"
+FROM "t";
+```
+
+### User-defined table named like the CTE for a window function
+
+```qd
+#qdwin_src = #(
+  #issues $id
+)
+#issues %%(project\p created_at\sd)%row_number:1 $id
+```
+
+```sql
+WITH
+  "qdwin_src" AS (
+    SELECT
+      "issues"."id" AS "id"
+    FROM "issues"
+  ),
+  "qdwin_src_1" AS (
+    SELECT
+      "issues"."id",
+      "issues"."title",
+      "issues"."description",
+      "issues"."created_at",
+      "issues"."author",
+      "issues"."status",
+      "issues"."project",
+      "issues"."duplicate_of",
+      "issues"."due_date",
+      row_number() OVER (PARTITION BY "issues"."project" ORDER BY "issues"."created_at" DESC NULLS LAST) AS "qdwin0"
+    FROM "issues"
+  )
+SELECT
+  "issues"."id"
+FROM "qdwin_src_1" AS "issues"
+WHERE
+  "issues"."qdwin0" = 1;
+```
+
+### User-defined table named like the CTE for a sorted list
+
+```qd
+#distinct_values = #(
+  #issues $id
+)
+#issues $id $#comments.user.username%list(\\created_at%min)
+```
+
+```sql
+WITH
+  "distinct_values" AS (
+    SELECT
+      "issues"."id" AS "id"
+    FROM "issues"
+  ),
+  "cte0" AS (
+    WITH
+      "distinct_values_1" AS (
+        SELECT
+          "comments"."issue" AS "pk",
+          "users"."username" AS "value",
+          min("comments"."created_at") AS "sort1"
+        FROM "comments"
+        JOIN "users" ON
+          "comments"."user" = "users"."id"
+        GROUP BY "comments"."issue", "users"."username"
+      )
+    SELECT
+      "distinct_values_1"."pk" AS "pk",
+      array_agg("distinct_values_1"."value" ORDER BY "distinct_values_1"."sort1" ASC NULLS LAST) AS "v1"
+    FROM "distinct_values_1"
+    GROUP BY "distinct_values_1"."pk"
+  )
+SELECT
+  "issues"."id",
+  "cte0"."v1"
+FROM "issues"
+LEFT JOIN "cte0" ON
+  "issues"."id" = "cte0"."pk";
 ```
 
 ## Window functions

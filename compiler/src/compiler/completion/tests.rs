@@ -499,6 +499,57 @@ fn user_defined_tables_offer_their_columns() {
 }
 
 #[test]
+fn user_defined_tables_can_come_in_any_order() {
+    // A table's query can use a table defined after it.
+    assert_columns(
+        "#b = #( #a $‸ )\n#a = #( #issues $id $title )\n#b",
+        &["id", "title"],
+    );
+    // And the last definition of a name counts, even in the tables written before it.
+    assert_columns(
+        "#b = #( #a $‸ )\n#a = #( #issues $id )\n#a = #( #issues $title )\n#b",
+        &["title"],
+    );
+    assert_columns(
+        "#a = #( #issues $id )\n#a = #( #issues $title )\n#a $‸",
+        &["title"],
+    );
+    // A table whose definition is incomplete doesn't keep the others from being completed.
+    assert_columns(
+        "#a = #( #issues $id )\n#b = #( #a $‸ )\n#c = #( #nonexistent $id )\n#b",
+        &["id"],
+    );
+}
+
+#[test]
+fn base_table_offers_each_user_defined_table_once() {
+    let completions = complete("#t = #( #issues $id )\n#t = #( #issues $title )\n#‸");
+    let items: Vec<_> = completions
+        .items
+        .iter()
+        .filter(|item| item.label == "t")
+        .collect();
+    assert_eq!(items.len(), 1);
+}
+
+#[test]
+fn a_user_defined_table_takes_the_place_of_a_table_of_the_schema() {
+    let completions = complete("#users = #( #issues $id )\n#‸");
+    let users: Vec<_> = completions
+        .items
+        .iter()
+        .filter(|item| item.label == "users")
+        .collect();
+    assert_eq!(users.len(), 1, "offered once");
+    assert_eq!(users[0].detail.as_deref(), Some("user-defined table"));
+    assert_columns("#users = #( #issues $id )\n#users $‸", &["id"]);
+    // Within its own definition, neither is offered.
+    let completions = complete("#users = #( #‸ )\n#users");
+    assert!(!labels(&completions).contains(&"users"));
+    assert!(labels(&completions).contains(&"issues"));
+}
+
+#[test]
 fn subqueries_have_their_own_base_table() {
     assert_columns("@latest = #( #comments $‸ )\n#issues", &COMMENTS);
     assert_columns("#t = #( #teams $‸ )\n#t", &["id", "name"]);

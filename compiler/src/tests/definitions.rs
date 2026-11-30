@@ -622,40 +622,291 @@ fn locals_within_a_function_are_read_in_order() {
     assert!(err.contains("@z"), "got: {err}");
 }
 
-#[test]
-fn user_defined_table_can_not_use_a_later_one() {
-    let input = "#b = #( #a $id )\n#a = #( #issues $id )\n#b $id";
-    assert_eq!(
-        compile(input).unwrap_err(),
-        "Base table `a` does not exist."
-    );
-    assert_eq!(error_location(input), (8, "#a"));
+/// Compiles `input` (which must succeed) for DuckDB, with flexible identifier resolution.
+fn compile_duckdb(input: &str) -> String {
+    let schema_json = get_test_resource("issue_schema.json");
+    let options = build_options(crate::options::IdentifierResolution::Flexible, "duckdb");
+    let compiler = Compiler::new(&schema_json, options).unwrap();
+    compiler.compile(input.to_string()).unwrap().sql
+}
+
+/// How many CTEs named `name` the SQL defines.
+fn ctes_named(sql: &str, name: &str) -> usize {
+    sql.matches(&format!(r#""{name}" AS ("#)).count()
+}
+
+/// Where the SQL defines the CTE named `name`.
+fn cte_position(sql: &str, name: &str) -> usize {
+    sql.find(&format!(r#""{name}" AS ("#))
+        .unwrap_or_else(|| panic!("no CTE `{name}` in: {sql}"))
 }
 
 #[test]
-fn user_defined_table_defined_twice_is_rejected() {
-    // Both would compile to CTEs of the same name, which isn't valid SQL.
-    let input = "#a = #( #issues $id )\n#a = #( #issues $title )\n#a $title";
-    assert_eq!(
-        compile(input).unwrap_err(),
-        "The user-defined table `#a` is defined more than once."
+fn a_user_defined_table_can_use_one_defined_after_it() {
+    let sql = compile_flat("#b = #( #a $id )\n#a = #( #issues $id )\n#b $id");
+    assert!(
+        sql.contains(r#""b" AS ( SELECT "a"."id" AS "id" FROM "a" )"#),
+        "got: {sql}"
     );
-    assert_eq!(error_location(input), (22, "#a"));
-    // With flexible identifier resolution, names that resolve to each other clash.
-    let input = "#my_table = #( #issues $id )\n#MyTable = #( #issues $title )\n#MyTable $title";
-    assert!(compile(input).is_err());
+    // Its CTE comes after that of the table it uses.
+    assert!(
+        cte_position(&sql, "a") < cte_position(&sql, "b"),
+        "got: {sql}"
+    );
+    // As the base table of a query of a union, too.
+    let sql = compile_flat(
+        "#all = #( #issues $id +++ #later $id )\n#later = #( #projects $id )\n#all $id",
+    );
+    assert!(
+        sql.contains(r#"UNION ALL SELECT "later"."id" FROM "later""#),
+        "got: {sql}"
+    );
+    assert!(
+        cte_position(&sql, "later") < cte_position(&sql, "all"),
+        "got: {sql}"
+    );
 }
 
 #[test]
-fn user_defined_table_named_like_a_table_of_the_schema_is_rejected() {
-    // Its CTE would hide the real table from the rest of the SQL, as in the join to `users` here.
-    let input = "#users = #( #issues $id )\n#issues $author.username";
+fn user_defined_tables_keep_the_order_they_are_written_in_where_they_can() {
+    let sql = compile(
+        "#w = #( #issues $id )\n#x = #( #projects $id )\n#y = #( #x $id )\n#z = #( #issues $id )\n\
+         #y $id",
+    )
+    .unwrap();
+    let positions: Vec<usize> = ["w", "x", "y", "z"]
+        .iter()
+        .map(|name| cte_position(&sql, name))
+        .collect();
+    assert!(positions.is_sorted(), "got: {sql}");
+    // A table moves only as far as it must: here `a` goes before `b`, which uses it, and `c`
+    // stays after `b`.
+    let sql = compile(
+        "#b = #( #a $id )\n#c = #( #issues $id )\n#a = #( #issues $id )\n#d = #( #b $id )\n#d $id",
+    )
+    .unwrap();
+    let positions: Vec<usize> = ["a", "b", "c", "d"]
+        .iter()
+        .map(|name| cte_position(&sql, name))
+        .collect();
+    assert!(positions.is_sorted(), "got: {sql}");
+}
+
+#[test]
+fn the_last_definition_of_a_user_defined_table_wins() {
+    let sql = compile_flat("#a = #( #issues $id )\n#a = #( #issues $title )\n#a $title");
+    assert_eq!(ctes_named(&sql, "a"), 1, "got: {sql}");
+    assert!(
+        sql.contains(r#""a" AS ( SELECT "issues"."title" AS "title""#),
+        "got: {sql}"
+    );
+    // The replaced definition isn't compiled at all, so it may have mistakes.
+    let sql = compile_flat("#a = #( #nonexistent $id )\n#a = #( #issues $title )\n#a $title");
+    assert!(!sql.contains("nonexistent"), "got: {sql}");
+    // It counts in the tables written before it, too.
+    let sql =
+        compile_flat("#a = #( #issues $id )\n#b = #( #a $* )\n#a = #( #issues $title )\n#b $title");
+    assert_eq!(ctes_named(&sql, "a"), 1, "got: {sql}");
+    assert!(
+        sql.contains(r#""b" AS ( SELECT "a"."title" AS "title""#),
+        "got: {sql}"
+    );
+    assert!(!sql.contains(r#""issues"."id""#), "got: {sql}");
+    assert!(
+        cte_position(&sql, "a") < cte_position(&sql, "b"),
+        "got: {sql}"
+    );
+    // With flexible identifier resolution, names that resolve to each other are the same name.
+    let sql = compile_flat(
+        "#my_table = #( #issues $id )\n#MyTable = #( #issues $title )\n#my_table $title",
+    );
+    assert_eq!(ctes_named(&sql, "MyTable"), 1, "got: {sql}");
+    assert_eq!(ctes_named(&sql, "my_table"), 0, "got: {sql}");
+    assert!(
+        sql.ends_with(r#"SELECT "MyTable"."title" FROM "MyTable";"#),
+        "got: {sql}"
+    );
+}
+
+#[test]
+fn a_user_defined_table_takes_the_place_of_a_table_of_the_schema() {
+    // The table's CTE has another name, so that it doesn't hide the table of the schema in the SQL,
+    // and the query reads from it under the user-defined table's name.
+    let sql = compile_flat("#users = #( #issues $id )\n#users $id");
+    assert!(
+        sql.starts_with(r#"WITH "users_1" AS ( SELECT "issues"."id" AS "id" FROM "issues" )"#),
+        "got: {sql}"
+    );
+    assert!(
+        sql.ends_with(r#"SELECT "users"."id" FROM "users_1" AS "users";"#),
+        "got: {sql}"
+    );
+    // As the base table of a query of a union, and of another user-defined table's query.
+    let sql = compile_flat("#users = #( #issues $id )\n#projects $id +++ #users $id");
+    assert!(
+        sql.ends_with(r#"UNION ALL SELECT "users"."id" FROM "users_1" AS "users";"#),
+        "got: {sql}"
+    );
+    let sql = compile_flat("#t = #( #users $id )\n#users = #( #issues $id )\n#t $id");
+    assert!(
+        sql.contains(r#""t" AS ( SELECT "users"."id" AS "id" FROM "users_1" AS "users" )"#),
+        "got: {sql}"
+    );
+    // With conditions that use window functions, which read from a CTE of their own.
+    let sql = compile_flat("#issues = #( #projects $id )\n#issues %%(id\\sd)%row_number:1 $id");
+    assert!(
+        sql.contains(r#""qdwin_src" AS ( SELECT "issues"."id", row_number()"#),
+        "got: {sql}"
+    );
+    assert!(
+        sql.contains(r#"FROM "issues_1" AS "issues" )"#),
+        "got: {sql}"
+    );
+    assert!(
+        sql.contains(r#"FROM "qdwin_src" AS "issues" WHERE"#),
+        "got: {sql}"
+    );
+    // With flexible identifier resolution, a name that resolves to the user-defined table's name.
+    let sql = compile_flat("#Users = #( #issues $id )\n#users $id");
+    assert!(
+        sql.ends_with(r#"SELECT "Users"."id" FROM "Users_1" AS "Users";"#),
+        "got: {sql}"
+    );
+    // A table in another schema is written with its schema, so it's never hidden.
+    let sql = compile_flat("#invoices = #( #issues $id )\n#/billing/invoices $id");
+    assert!(
+        sql.ends_with(r#"FROM "billing"."invoices" AS "invoices";"#),
+        "got: {sql}"
+    );
+}
+
+#[test]
+fn a_relationship_goes_to_the_table_of_the_schema_whatever_the_user_defined_tables() {
+    let sql = compile_flat("#users = #( #issues $id )\n#issues $author.username");
+    assert!(sql.starts_with(r#"WITH "users_1" AS ("#), "got: {sql}");
+    assert_eq!(ctes_named(&sql, "users"), 0, "got: {sql}");
+    assert!(
+        sql.contains(r#"LEFT JOIN "users" ON "issues"."author" = "users"."id""#),
+        "got: {sql}"
+    );
+    // And to many related records.
+    let sql = compile_flat("#comments = #( #issues $id )\n#issues $#comments");
+    assert_eq!(ctes_named(&sql, "comments"), 0, "got: {sql}");
+    assert!(sql.contains(r#"FROM "comments" GROUP BY"#), "got: {sql}");
+    // DuckDB compares names without regard to case, even quoted, so `Users` would hide `users`.
+    let sql = compile_duckdb("#Users = #( #issues $id )\n#issues $author.username");
+    assert!(sql.starts_with("WITH\n  \"Users_1\" AS ("), "got: {sql}");
+}
+
+#[test]
+fn a_user_defined_table_defined_in_terms_of_itself_is_rejected() {
+    // Within its own definition, the name refers to the user-defined table, even when the schema
+    // has a table of that name.
+    let input = "#issues = #( #issues status:open $* )\n#issues $title";
+    let err = compile_located(input).unwrap_err();
+    assert_eq!(
+        err.message,
+        "The user-defined table `#issues` is defined in terms of itself."
+    );
+    assert_eq!(
+        err.hint.as_deref(),
+        Some(
+            "The user-defined table `#issues` takes the place of the table `issues` of the \
+             schema, even within its own definition. To use the real table, give the \
+             user-defined table another name."
+        )
+    );
+    assert_eq!(error_location(input), (13, "#issues"));
+    // A table that hides nothing gets no hint.
+    let err = compile_located("#t = #( #t $id )\n#t $id").unwrap_err();
+    assert_eq!(
+        err.message,
+        "The user-defined table `#t` is defined in terms of itself."
+    );
+    assert_eq!(err.hint, None);
+    // Through a query of a union.
+    let input = "#t = #( #issues $id +++ #t $id )\n#t $id";
+    assert_eq!(error_location(input), (24, "#t"));
+    // Through other user-defined tables, located where the cycle closes.
+    let input = "#a = #( #b $id )\n#b = #( #a $id )\n#a $id";
     assert_eq!(
         compile(input).unwrap_err(),
-        "The user-defined table `#users` has the name of a table in the schema, which it would hide."
+        "The user-defined table `#a` is defined in terms of itself. (The cycle is `#a` → `#b` → \
+         `#a`.)"
     );
-    assert_eq!(error_location(input), (0, "#users"));
-    assert!(compile("#Users = #( #issues $id )\n#Users $id").is_err());
+    assert_eq!(error_location(input), (25, "#a"));
+    let input = "#a = #( #b $id )\n#b = #( #c $id )\n#c = #( #a $id )\n#issues $id";
+    assert_eq!(
+        compile(input).unwrap_err(),
+        "The user-defined table `#a` is defined in terms of itself. (The cycle is `#a` → `#b` → \
+         `#c` → `#a`.)"
+    );
+    assert_eq!(error_location(input), (42, "#a"));
+    // A table that the cycle starts from, but that isn't part of it, isn't named.
+    let input = "#x = #( #a $id )\n#a = #( #b $id )\n#b = #( #a $id )\n#x $id";
+    assert_eq!(
+        compile(input).unwrap_err(),
+        "The user-defined table `#a` is defined in terms of itself. (The cycle is `#a` → `#b` → \
+         `#a`.)"
+    );
+    // The replaced definition of a name isn't part of any cycle.
+    let sql = compile("#a = #( #a $id )\n#a = #( #issues $id )\n#a $id").unwrap();
+    assert_eq!(ctes_named(&sql, "a"), 1, "got: {sql}");
+}
+
+#[test]
+fn a_user_defined_table_can_have_the_name_of_a_cte_that_the_compiler_makes() {
+    // Each of these names one of the compiler's own CTEs, which takes another name instead.
+    let sql = compile_flat("#cte0 = #( #issues $id )\n#projects $id $#issues");
+    assert_eq!(ctes_named(&sql, "cte0"), 1, "got: {sql}");
+    assert!(
+        sql.contains(r#"LEFT JOIN "cte1" ON "projects"."id" = "cte1"."pk""#),
+        "got: {sql}"
+    );
+    let sql = compile_flat("#pipe0 = #( #issues $id )\n#issues $id ~~~ $id");
+    assert_eq!(ctes_named(&sql, "pipe0"), 1, "got: {sql}");
+    assert!(
+        sql.ends_with(r#"SELECT "pipe1"."id" FROM "pipe1";"#),
+        "got: {sql}"
+    );
+    let sql = compile_flat("#qdwin_src = #( #issues $id )\n#issues %%(id\\sd)%row_number:1 $id");
+    assert_eq!(ctes_named(&sql, "qdwin_src"), 1, "got: {sql}");
+    assert!(
+        sql.contains(r#"FROM "qdwin_src_1" AS "issues""#),
+        "got: {sql}"
+    );
+    let sql = compile_flat(
+        "#distinct_values = #( #issues $id )\n#issues $#comments.user.username%list(\\\\created_at%min)",
+    );
+    assert_eq!(ctes_named(&sql, "distinct_values"), 1, "got: {sql}");
+    assert_eq!(ctes_named(&sql, "distinct_values_1"), 1, "got: {sql}");
+    // The compiler's CTEs within a user-defined table's own query avoid the names too, since they
+    // would hide the user-defined table there.
+    let sql = compile_flat("#pipe0 = #( #issues $id )\n#t = #( #pipe0 $id ~~~ $id )\n#t $id");
+    assert_eq!(ctes_named(&sql, "pipe0"), 1, "got: {sql}");
+    assert!(
+        sql.contains(r#""pipe1" AS ( SELECT "pipe0"."id" AS "id" FROM "pipe0" )"#),
+        "got: {sql}"
+    );
+    let sql =
+        compile_flat("#t = #( #projects $id $#issues -> n )\n#cte0 = #( #issues $id )\n#t $n");
+    assert_eq!(ctes_named(&sql, "cte0"), 1, "got: {sql}");
+    // So do those of a constant's query.
+    let sql = compile_flat(
+        "@n = #( #projects #issues:>5 $%count )\n#cte0 = #( #issues $id )\n#cte0 $id $@n",
+    );
+    assert_eq!(ctes_named(&sql, "cte0"), 1, "got: {sql}");
+}
+
+#[test]
+fn user_defined_tables_whose_names_differ_only_in_case_have_ctes_of_their_own() {
+    // With strict identifier resolution, these are two tables. Their names would clash in
+    // DuckDB, which compares names without regard to case.
+    let sql =
+        compile_strict("#a = #( #issues $id )\n#A = #( #issues $title )\n#a $id +++ #A $title");
+    assert_eq!(ctes_named(&sql, "a"), 1, "got: {sql}");
+    assert_eq!(ctes_named(&sql, "A_1"), 1, "got: {sql}");
+    assert!(sql.contains(r#"FROM "A_1" AS "A""#), "got: {sql}");
 }
 
 #[test]

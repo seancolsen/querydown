@@ -18,7 +18,7 @@ Functions come in three kinds:
 - Any **more** arguments go in parentheses after the function's name, separated by **spaces** (not commas).
 - A function that needs no more arguments takes no parentheses.
 
-You can also [call a function without a pipe](./language.md#function-calling), and [define functions](./language.md#user-defined-functions) of your own. The list of built-in functions is still short, and more will be added. A function you define with the name of a built-in one [takes its place](./language.md#hiding-a-built-in-function-or-a-column), so a function added later never changes what your query means.
+You can also [call a function without a pipe](./language.md#function-calling), and [define functions](./language.md#user-defined-functions) of your own. The list of built-in functions is still short, and more will be added. A function you define with the name of a built-in one [takes its place](./language.md#hiding-a-built-in-function-a-column-or-a-table), so a function added later never changes what your query means.
 
 The examples use the [sample issue-tracker schema](./sample-schema.md).
 

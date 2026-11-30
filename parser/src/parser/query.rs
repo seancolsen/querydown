@@ -199,14 +199,11 @@ fn constant<'src>(query: impl Psr<'src, Query> + 'src) -> impl Psr<'src, Constan
 /// Parses one user-defined table definition, e.g. `#project_months = #( #issues ... )`. The
 /// right-hand side is a `#( ... )` subquery whose result becomes a CTE usable as a base table.
 fn table_def<'src>(query: impl Psr<'src, Query> + 'src) -> impl Psr<'src, TableDef> {
-    with_loc(just(TABLE_SIGIL).ignore_then(db_identifier()))
+    just(TABLE_SIGIL)
+        .ignore_then(db_identifier())
         .then_ignore(pad().then(just(DEFINITION_ASSIGN)).then(pad()))
         .then(table_subquery(query))
-        .map(|((name, name_loc), query)| TableDef {
-            name,
-            name_loc,
-            query,
-        })
+        .map(|(name, query)| TableDef { name, query })
 }
 
 /// Parses a `#( query )` subquery into the [`Query`] it wraps.

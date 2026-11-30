@@ -321,15 +321,20 @@ impl Walker<'_> {
                 return Some(found);
             }
         }
+        // User-defined tables can come in any order, so each one's query can use any of them.
         let mut available_tables = outer_tables.to_vec();
+        available_tables.extend(tables.iter().cloned());
         for table in tables {
             if is_sentinel(&table.name) {
                 return found(Target::Nothing);
             }
-            if let Some(found) = self.query(&table.query, &available_tables) {
+            if let Some(mut found) = self.query(&table.query, &available_tables) {
+                // A user-defined table can't be the base table of its own query.
+                if matches!(found.target, Target::BaseTable) {
+                    found.excluded = Some(table.name.clone());
+                }
                 return Some(found);
             }
-            available_tables.push(table.clone());
         }
         None
     }
