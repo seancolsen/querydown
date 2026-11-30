@@ -3,7 +3,7 @@ use querydown_parser::ast::*;
 use crate::{
     compiler::expr::{convert_definition_with_env, convert_expr},
     errors::msg,
-    schema::ValueType,
+    schema::{TableId, ValueType},
     sql::{
         expr::build::*,
         tree::{CtePurpose, SqlExpr},
@@ -55,14 +55,23 @@ pub fn convert_comparison(c: Comparison, scope: &mut Scope) -> Result<SqlExpr, E
         }) = &left
         {
             let prefixed = scope.prefixed(parts);
-            if let Some((head_parts, def)) = resolve_custom_comparison(&prefixed, scope)? {
-                return convert_custom_comparison(def, head_parts, c.operator, c.right, scope);
+            if let Some((head_parts, def, table_id)) = resolve_custom_comparison(&prefixed, scope)?
+            {
+                let (operator, right) = (c.operator, c.right);
+                return convert_custom_comparison(
+                    def, table_id, head_parts, operator, right, scope,
+                );
             }
             // Failing an explicitly-named custom comparison, a comparison whose left-hand side is a
             // path to a single linked record can defer to that record's table-wide linked-record
             // comparison, e.g. `author:alice` becoming `author.username:alice`.
-            if let Some((head_parts, def)) = resolve_linked_record_comparison(&prefixed, scope)? {
-                return convert_custom_comparison(def, head_parts, c.operator, c.right, scope);
+            if let Some((head_parts, def, table_id)) =
+                resolve_linked_record_comparison(&prefixed, scope)?
+            {
+                let (operator, right) = (c.operator, c.right);
+                return convert_custom_comparison(
+                    def, table_id, head_parts, operator, right, scope,
+                );
             }
         }
     }
@@ -375,12 +384,13 @@ fn convert_expression_vs_zero(
 }
 
 /// If `parts` names a custom comparison, returns the head of the path (the parts leading to the
-/// table hosting the comparison) together with the matched definition. A real column of the same
-/// name takes precedence, in which case this returns `None`.
+/// table hosting the comparison) together with the matched definition. A custom comparison takes
+/// the place of a real column of the same name (including a link column, whose linked record
+/// comparison it then takes the place of too).
 fn resolve_custom_comparison(
     parts: &[PathPart],
     scope: &Scope,
-) -> Result<Option<(Vec<PathPart>, CustomComparisonDef)>, Error> {
+) -> Result<Option<(Vec<PathPart>, CustomComparisonDef, TableId)>, Error> {
     // Only a trailing plain column can name a custom comparison.
     let Some((
         PathPart {
@@ -407,17 +417,10 @@ fn resolve_custom_comparison(
             _ => return Ok(None),
         }
     };
-    // A real column of the same name takes precedence over a custom comparison.
-    if scope
-        .options
-        .resolve_identifier(&table.column_lookup, name)
-        .is_some()
-    {
-        return Ok(None);
-    }
+    // A custom comparison takes the place of a real column of the same name.
     Ok(scope
         .get_custom_comparison(table.id, name)
-        .map(|def| (head_parts.to_vec(), def.clone())))
+        .map(|def| (head_parts.to_vec(), def.clone(), table.id)))
 }
 
 /// If `parts` names a single linked record — a chain of to-one links ending at a table, with no
@@ -428,7 +431,7 @@ fn resolve_custom_comparison(
 fn resolve_linked_record_comparison(
     parts: &[PathPart],
     scope: &Scope,
-) -> Result<Option<(Vec<PathPart>, CustomComparisonDef)>, Error> {
+) -> Result<Option<(Vec<PathPart>, CustomComparisonDef, TableId)>, Error> {
     // Only a path that resolves to a single linked record qualifies. A path ending in a column (or a
     // to-many chain, or an empty path) is handled by the ordinary comparison logic. A path that
     // fails to clarify is likewise left to the ordinary logic to surface the error.
@@ -445,13 +448,15 @@ fn resolve_linked_record_comparison(
     };
     Ok(scope
         .get_custom_comparison(table.id, LINKED_RECORD_COMPARISON_NAME)
-        .map(|def| (parts.to_vec(), def.clone())))
+        .map(|def| (parts.to_vec(), def.clone(), table.id)))
 }
 
 /// Expands a custom comparison: the right-hand side value is bound to the definition's parameter and
-/// the (possibly operator-switched) body is compiled in place of the comparison.
+/// the (possibly operator-switched) body is compiled in place of the comparison. `table_id` is the
+/// table that hosts the comparison.
 fn convert_custom_comparison(
     def: CustomComparisonDef,
+    table_id: TableId,
     head_parts: Vec<PathPart>,
     call_operator: Operator,
     right: ComparisonSide,
@@ -461,6 +466,7 @@ fn convert_custom_comparison(
     // is entered.
     let context = scope.context();
     let _guard = scope.enter_expansion(Expansion::CustomComparison {
+        table_id,
         table: def.table.to_string(),
         name: def.name.clone(),
     })?;

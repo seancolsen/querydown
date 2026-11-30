@@ -1908,6 +1908,9 @@ For a computation needed only once, you can also write it inline, piping the col
 functions before the aggregate function: see
 [aggregating a computed value](#aggregating-a-computed-value).
 
+A computed column can have the name of a real column of its table, and then takes the place of the
+real column: see [hiding a built-in function or a column](#hiding-a-built-in-function-or-a-column).
+
 ### User-defined functions
 
 A function names a computation, which you can then apply to different values.
@@ -1922,8 +1925,9 @@ A function names a computation, which you can then apply to different values.
 A function is defined with `@@name = @param1 @param2 => body`. It behaves like a built-in scalar
 function: you can apply it with a pipe (`value|name`), possibly with more arguments
 (`value|name(extra)`), where the piped-in value is the first argument. When applied, the
-arguments are bound to the parameters and the body is **inlined** into the generated SQL. (Built-in
-functions take precedence over a user-defined function of the same name.)
+arguments are bound to the parameters and the body is **inlined** into the generated SQL. A
+function named like a built-in function takes its place: see
+[hiding a built-in function or a column](#hiding-a-built-in-function-or-a-column).
 
 Although the body is inlined, each piece of it keeps the meaning it had where it was written:
 
@@ -2050,6 +2054,9 @@ A few more things to know:
   [argument to a function](#user-defined-functions). So ``comment:`title` `` finds issues having a
   comment that mentions the issue's own title: `title` is a column of the issue, even though the
   definition uses `@x` within `#comments{ }`.
+- A custom comparison can have the name of a real column of its table. It then takes the place of
+  the real column on the left-hand side of a comparison: see
+  [hiding a built-in function or a column](#hiding-a-built-in-function-or-a-column).
 
 ### Linked record comparisons
 
@@ -2207,13 +2214,61 @@ Each kind of definition has names of its own.
   comparison is used on the left-hand side of a comparison (`size:big`), and the computed column
   everywhere else (`$size`).
 
-A definition never takes the place of something built in, and isn't reported as an error when it
-would. It's just ignored:
+A definition can also have the name of a built-in function, or of a real column of its table. It
+then takes the place of that function or column: see
+[hiding a built-in function or a column](#hiding-a-built-in-function-or-a-column).
 
-- A function named like a [built-in function](./functions.md) is ignored in favor of the built-in
-  one.
-- A computed column or custom comparison named like a real column of its table is ignored in favor
-  of the real column.
+### Hiding a built-in function or a column
+
+A definition named like something that's built in takes its place, wherever the query uses the
+name:
+
+- A function named like a [built-in function](./functions.md) takes the place of the built-in one,
+  whether it's applied with a pipe (`value|name`) or [called](#function-calling) (`@@name(value)`).
+- A computed column named like a real column of its table takes the place of the real column.
+- A custom comparison named like a real column of its table takes the place of the real column on
+  the left-hand side of a comparison.
+
+> Show every user, with their email address left out
+
+```qd
+#users.email = @null
+#users $*
+```
+
+This way, a function added to Querydown, or a column added to your database, never changes what an
+existing query means: the query's own definition still counts.
+
+A few more things to know:
+
+- A computed column takes the place of the real column everywhere that the name is written: in
+  result columns, conditions, sorting, and grouping, in aggregates, in other definitions, and across
+  relationships (`$author.email`). In a [column glob](#column-globs) (`$*`), it's shown in the real
+  column's place.
+- A computed column named like a link, such as `author` of `issues`, hides the link too, so
+  `author.username` is an error. So is comparing against the linked record, as in `author:alice`
+  with a [linked record comparison](#linked-record-comparisons).
+- The SQL that the compiler writes for itself, such as the joins of a path, still uses the real
+  columns. So does the [default text search](#default-text-search), which searches every text
+  column of the table, unless you [configure it](#configuring-the-default-text-search).
+- Aggregate functions (`%name`) and window functions are never hidden, since a user-defined
+  function can't be applied with `%`.
+- A name written in the query refers to the definition whenever it resolves to the definition's
+  name. So with [flexible identifiers](#flexible-identifiers), `#users.Email` hides `email`.
+- The [built-in constants](#built-in-constants), such as `@now`, are the exception: a constant
+  named like one of them is ignored.
+
+Within its own definition, the name refers to the definition itself, so a definition can't use what
+it hides. It would be defined in terms of itself, which is an error:
+
+> Attempt to show each issue's title in capital letters, using a computed column named like the real column
+
+```qd error
+#issues.title = title|uppercase
+#issues $title
+```
+
+Give the definition another name instead, such as `#issues.loud_title = title|uppercase`.
 
 ### Names within a function
 

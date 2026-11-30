@@ -121,6 +121,8 @@ let result = compiler.compile(format!("{prelude}\n{query}"))?;
 
 The locations in an error then count the prelude's lines too. If that matters to you, compile the query [in sections](#compile-a-query-in-sections) instead, which keeps the definitions apart.
 
+A definition named like a built-in function or a real column [takes its place](../language.md#hiding-a-built-in-function-or-a-column), so a prelude can change what a column means for your users, and a column added to your database later doesn't change what the prelude means.
+
 ## Compile a query in sections
 
 An application with a query builder might hold a query as several inputs instead of as one piece of text: a base table chosen from a menu, and separate fields for the conditions, the sorting, and the result columns. You can parse each of those on its own and assemble them into a query.

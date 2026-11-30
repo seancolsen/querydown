@@ -17,6 +17,14 @@ fn compile(input: &str) -> Result<String, String> {
     compile_located(input).map_err(|e| e.message)
 }
 
+/// Compiles `input` (which must succeed) with strict identifier resolution.
+fn compile_strict(input: &str) -> String {
+    let schema_json = get_test_resource("issue_schema.json");
+    let options = build_options(crate::options::IdentifierResolution::Strict, "postgres");
+    let compiler = Compiler::new(&schema_json, options).unwrap();
+    compiler.compile(input.to_string()).unwrap().sql
+}
+
 /// Compiles `input` (which must succeed), with each run of whitespace in the SQL collapsed to a space.
 fn compile_flat(input: &str) -> String {
     let sql = compile(input).unwrap();
@@ -47,14 +55,6 @@ fn function_wrong_arg_count_is_rejected() {
     // `add` expects two parameters, but the call supplies only one (the piped-in value).
     let err = compile("@@add = @a @b => @a + @b\n#issues $id|add").unwrap_err();
     assert!(err.contains("argument"), "got: {err}");
-}
-
-#[test]
-fn user_function_does_not_shadow_builtin() {
-    // A user-defined function named like a built-in is ignored in favor of the built-in.
-    let sql = compile("@@floor = @x => @x * 2\n#issues $id|floor").unwrap();
-    assert!(sql.contains("FLOOR"), "got: {sql}");
-    assert!(!sql.contains("* 2"), "got: {sql}");
 }
 
 #[test]
@@ -383,14 +383,216 @@ fn each_kind_of_definition_has_names_of_its_own() {
     );
 }
 
+// A definition named like a built-in function or a real column takes its place. See "Names that
+// don't clash" in docs/language.md.
+
 #[test]
-fn real_columns_take_precedence_over_definitions_named_like_them() {
-    let sql = compile("#issues.title = id\n#issues $title").unwrap();
-    assert!(sql.contains(r#""issues"."title""#), "got: {sql}");
-    assert!(!sql.contains(r#""issues"."id""#), "got: {sql}");
+fn a_user_function_takes_the_place_of_a_built_in_function() {
+    // Applied with a pipe, with arguments, and called directly.
+    let sql = compile("@@floor = @x => @x * 2\n#issues $id|floor").unwrap();
+    assert!(sql.contains(r#""issues"."id" * 2"#), "got: {sql}");
+    assert!(!sql.contains("FLOOR"), "got: {sql}");
+    let sql = compile("@@round = @x @n => @x + @n\n#issues $id|round(2)").unwrap();
+    assert!(sql.contains(r#""issues"."id" + 2"#), "got: {sql}");
+    let sql = compile("@@floor = @x => @x * 2\n#issues $@@floor(id)").unwrap();
+    assert!(sql.contains(r#""issues"."id" * 2"#), "got: {sql}");
+    // Within a function given to `map`.
+    let sql = compile(
+        "@@uppercase = @x => @x|lowercase\n#issues $#labels.name%list|map(@n => @n|uppercase)",
+    )
+    .unwrap();
+    assert!(sql.contains("lower("), "got: {sql}");
+    assert!(!sql.contains("upper("), "got: {sql}");
+    // Type inference uses it too: this `length` is text, so `:` looks for text within it.
+    let sql = compile("@@length = @x => @x|uppercase\n#issues title|length:foo $id").unwrap();
+    assert!(sql.contains("strpos("), "got: {sql}");
+    // Aggregate functions are applied with `%`, which a user-defined function never is.
+    let sql = compile("@@max = @x => @x + 1\n#projects $#issues.id%max $id|max").unwrap();
+    assert!(sql.contains(r#"max("issues"."id")"#), "got: {sql}");
+    assert!(sql.contains(r#""projects"."id" + 1"#), "got: {sql}");
+}
+
+#[test]
+fn a_computed_column_takes_the_place_of_a_real_column() {
+    let definition = "#issues.title = id\n";
+    let compile = |query: &str| compile_flat(&format!("{definition}{query}"));
+    // A result column, a condition, and sorting.
+    let sql = compile("#issues title:5 \\\\title $title");
+    assert!(!sql.contains(r#""issues"."title""#), "got: {sql}");
+    assert!(sql.contains(r#"WHERE "issues"."id" = 5"#), "got: {sql}");
+    assert!(sql.contains(r#"ORDER BY "issues"."id""#), "got: {sql}");
+    // Grouping, and an aggregate of the records being queried.
+    let sql = compile("#issues $title \\g $title%max");
+    assert!(sql.contains(r#"max("issues"."id")"#), "got: {sql}");
+    assert!(sql.contains(r#"GROUP BY "issues"."id""#), "got: {sql}");
+    // Across a relationship to one record, and to many.
+    let sql = compile("#comments $issue.title");
+    assert!(sql.contains(r#"SELECT "issues"."id" FROM"#), "got: {sql}");
+    let sql = compile("#users $#issues.title%max");
+    assert!(sql.contains(r#"max("issues"."id")"#), "got: {sql}");
+    // Within another definition.
+    let sql = compile("#issues.next = title + 1\n#issues $next");
+    assert!(sql.contains(r#""issues"."id" + 1"#), "got: {sql}");
+    // The SQL that the compiler writes for itself uses the real columns: here, the `pk` of the CTE
+    // and the join to it use `author`, which a computed column hides.
+    let sql = compile_flat("#issues.author = 1\n#users $#issues.author%max");
+    assert!(sql.contains(r#""issues"."author" AS "pk""#), "got: {sql}");
+    assert!(sql.contains("max(1)"), "got: {sql}");
+}
+
+#[test]
+fn a_column_glob_shows_a_computed_column_in_place_of_the_real_column_it_hides() {
+    let sql = compile_flat("#issues.title = id\n#issues $*");
+    assert!(
+        sql.contains(r#"SELECT "issues"."id", "issues"."id", "issues"."description","#),
+        "got: {sql}"
+    );
+    let sql = compile_flat("#users.username = id\n#issues $author.*");
+    assert!(
+        sql.contains(r#"SELECT "users"."id", "users"."id", "users"."email","#),
+        "got: {sql}"
+    );
+    // A column of the glob named in its parentheses is the computed column too.
+    let sql = compile_flat("#issues.title = id\n#issues $*(title \\sd)");
+    assert!(sql.contains(r#"ORDER BY "issues"."id" DESC"#), "got: {sql}");
+}
+
+#[test]
+fn a_computed_column_hides_a_link_column() {
+    let sql = compile_flat("#issues.author = id\n#issues $author");
+    assert!(sql.contains(r#"SELECT "issues"."id" FROM"#), "got: {sql}");
+    let input = "#issues.author = id\n#issues $author.username";
+    let err = compile_located(input).unwrap_err();
+    assert_eq!(
+        err.message,
+        "The computed column `author` on the table `issues` isn't a link, so it can only appear at \
+         the end of a path."
+    );
+    assert_eq!(
+        err.hint.as_deref(),
+        Some(
+            "The computed column takes the place of the real column `author`, which links to the \
+             table `users`. To follow that link, give the computed column another name."
+        )
+    );
+    assert_eq!(error_location(input), (36, "username"));
+    // A computed column that hides a column that isn't a link isn't one either.
+    let err = compile_located("#issues.title = id\n#issues $title.id").unwrap_err();
+    assert_eq!(err.hint, None);
+}
+
+#[test]
+fn a_custom_comparison_takes_the_place_of_a_real_column() {
     let sql = compile("#issues.title:@x = description:@x\n#issues title:foo $id").unwrap();
+    assert!(
+        sql.contains(r#"lower("issues"."description""#),
+        "got: {sql}"
+    );
+    assert!(!sql.contains("title"), "got: {sql}");
+    // Across a relationship.
+    let sql = compile("#issues.title:@x = description:@x\n#comments issue.title:foo $id").unwrap();
+    assert!(
+        sql.contains(r#"lower("issues"."description""#),
+        "got: {sql}"
+    );
+    // A link column, which takes the place of its linked record comparison too.
+    let sql = compile_flat(
+        "#users.__querydown_linked_record_comparison:@x = username:@x\n\
+         #issues.author:@x = id:@x\n\
+         #issues author:3 $id",
+    );
+    assert!(sql.contains(r#"WHERE "issues"."id" = 3"#), "got: {sql}");
+}
+
+#[test]
+fn a_default_text_search_searches_the_real_columns() {
+    // It isn't written in terms of the columns' names, so the definitions that hide them don't
+    // apply.
+    let sql =
+        compile("#issues.title = id\n#issues.description:@x = id:@x\n#issues foo $id").unwrap();
     assert!(sql.contains(r#"lower("issues"."title""#), "got: {sql}");
-    assert!(!sql.contains("description"), "got: {sql}");
+    assert!(
+        sql.contains(r#"lower("issues"."description""#),
+        "got: {sql}"
+    );
+    let sql = compile("#users.username = id\n#issues author{foo} $id").unwrap();
+    assert!(sql.contains(r#"lower("users"."username""#), "got: {sql}");
+}
+
+#[test]
+fn a_definition_cannot_use_what_it_hides() {
+    let input = "#issues.title = title|uppercase\n#issues $title";
+    let err = compile_located(input).unwrap_err();
+    assert_eq!(
+        err.message,
+        "The computed column `title` on the table `issues` is defined in terms of itself."
+    );
+    assert_eq!(
+        err.hint.as_deref(),
+        Some(
+            "The computed column `title` takes the place of the real column `title`, even within \
+             its own definition. To use the real column, give the computed column another name."
+        )
+    );
+    assert_eq!(error_location(input), (16, "title"));
+
+    let input = "#issues.title:@x = title:@x\n#issues title:foo";
+    let err = compile_located(input).unwrap_err();
+    assert_eq!(
+        err.message,
+        "The custom comparison `title` on the table `issues` is defined in terms of itself."
+    );
+    assert_eq!(
+        err.hint.as_deref(),
+        Some(
+            "The custom comparison `title` takes the place of the real column `title` on the left \
+             of a comparison, even within its own definition. To compare the real column, give the \
+             custom comparison another name."
+        )
+    );
+    assert_eq!(error_location(input), (19, "title:@x"));
+
+    let input = "@@floor = @x => @x|floor\n#issues $id|floor";
+    let err = compile_located(input).unwrap_err();
+    assert_eq!(
+        err.message,
+        "The function `floor` calls itself, but functions can't be recursive."
+    );
+    assert_eq!(
+        err.hint.as_deref(),
+        Some(
+            "The function `floor` takes the place of the built-in function `floor`, even within \
+             its own definition. To use the built-in function, give this function another name."
+        )
+    );
+    assert_eq!(error_location(input), (18, "|floor"));
+
+    // Nor can another definition that it's used in.
+    let err = compile_located("#issues.title = a\n#issues.a = title\n#issues $title").unwrap_err();
+    assert!(err
+        .message
+        .ends_with("(The cycle is `issues.title` → `issues.a` → `issues.title`.)"));
+    assert!(err.hint.is_some());
+    // A definition that hides nothing gets no hint.
+    let err = compile_located("#issues.foo = foo\n#issues $foo").unwrap_err();
+    assert_eq!(err.hint, None);
+}
+
+#[test]
+fn a_definition_hides_what_its_name_resolves_to() {
+    // With flexible identifier resolution, `title` resolves to the computed column `Title`.
+    let sql = compile("#issues.Title = id\n#issues $title").unwrap();
+    assert!(!sql.contains(r#""issues"."title""#), "got: {sql}");
+    let sql = compile("#issues.Title:@x = description:@x\n#issues title:foo $id").unwrap();
+    assert!(!sql.contains(r#""issues"."title""#), "got: {sql}");
+    // With strict identifier resolution, it doesn't, so it's the real column.
+    let sql = compile_strict("#issues.Title = id\n#issues $title");
+    assert!(sql.contains(r#""issues"."title""#), "got: {sql}");
+    let sql = compile_strict("#issues.Title:@x = description:@x\n#issues title:foo $id");
+    assert!(sql.contains(r#"lower("issues"."title""#), "got: {sql}");
+    // Function names are always matched exactly.
+    let sql = compile("@@Floor = @x => @x * 2\n#issues $id|floor").unwrap();
+    assert!(sql.contains("FLOOR"), "got: {sql}");
 }
 
 #[test]

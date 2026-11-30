@@ -2,7 +2,11 @@ use querydown_parser::ast::*;
 
 use crate::{
     errors::msg,
-    schema::{links::Link, Table, ValueType},
+    schema::{
+        chain::Chain,
+        links::{Link, LinkToOne},
+        Table, ValueType,
+    },
     sql::expr::build::*,
     sql::tree::{CtePurpose, SqlExpr},
     Error,
@@ -166,8 +170,8 @@ fn convert_path(parts: Vec<PathPart>, scope: &mut Scope) -> Result<SqlExpr, Erro
 
 /// If `parts` names a computed column, returns the head of the path (the parts that lead to the
 /// table hosting the computed column) together with the computed column's expression and the
-/// [`Expansion`] identifying it (with which to guard its expansion against cycles). A real column of
-/// the same name always takes precedence, in which case this returns `None`.
+/// [`Expansion`] identifying it (with which to guard its expansion against cycles). A computed column
+/// takes the place of a real column of the same name.
 pub(super) fn resolve_computed_column(
     parts: &[PathPart],
     scope: &Scope,
@@ -198,16 +202,10 @@ pub(super) fn resolve_computed_column(
             _ => return Ok(None),
         }
     };
-    // A real column of the same name takes precedence over a computed column.
-    if scope
-        .options
-        .resolve_identifier(&table.column_lookup, name)
-        .is_some()
-    {
-        return Ok(None);
-    }
+    // A computed column takes the place of a real column of the same name.
     Ok(scope.get_computed_column(table.id, name).map(|expr| {
         let expansion = Expansion::ComputedColumn {
+            table_id: table.id,
             table: table.written_name(),
             column: name.clone(),
         };
@@ -347,9 +345,10 @@ fn convert_condition_set_entry(entry: Expr, scope: &mut Scope) -> Result<SqlExpr
 /// table's text-like columns, each matched against `term` with the type-aware match operator
 /// (case-insensitive "contains").
 ///
-/// Every column reference and custom-comparison lookup produced here flows back through the ordinary
-/// comparison machinery, which applies the scope's `path_prefix`, so the search lands on the scoped
-/// table's columns (e.g. `issue{dashboard}` searches `issue.title`, `issue.description`, …).
+/// The search lands on the scoped table's columns (e.g. `issue{dashboard}` searches `issue.title`,
+/// `issue.description`, …). Those are the table's real columns, even where a computed column or a
+/// custom comparison takes the place of one of them, since the search isn't written in terms of
+/// their names.
 ///
 /// The expressions synthesized for the search are all located at the search term, `loc`.
 fn convert_default_text_search(
@@ -357,29 +356,31 @@ fn convert_default_text_search(
     loc: Loc,
     scope: &mut Scope,
 ) -> Result<SqlExpr, Error> {
-    let column = |name: String| {
-        let path = vec![PathPart::new(PathPartKind::Column(name), loc)];
-        ComparisonSide::Expr(Expr::new(ExprKind::Path(path), loc))
-    };
-    let search_term = || ComparisonSide::Expr(Expr::new(term.clone(), loc));
-    let table = get_prefix_table(scope)?;
+    let term = Expr::new(term, loc);
+    let (table, chain_to_table) = get_prefix_table(scope)?;
     let table_id = table.id;
     let table_name = table.written_name();
 
-    // A custom comparison with the reserved name lets the schema author configure the search.
+    // A custom comparison with the reserved name lets the schema author configure the search. It
+    // flows back through the ordinary comparison machinery, which applies the scope's
+    // `path_prefix`.
     if scope
         .get_custom_comparison(table_id, DEFAULT_TEXT_SEARCH_COMPARISON_NAME)
         .is_some()
     {
+        let name = DEFAULT_TEXT_SEARCH_COMPARISON_NAME.to_string();
+        let path = vec![PathPart::new(PathPartKind::Column(name), loc)];
         let comparison = Comparison {
-            left: column(DEFAULT_TEXT_SEARCH_COMPARISON_NAME.to_string()),
+            left: ComparisonSide::Expr(Expr::new(ExprKind::Path(path), loc)),
             operator: Operator::Match,
-            right: search_term(),
+            right: ComparisonSide::Expr(term),
         };
         return convert_comparison(comparison, scope);
     }
 
-    // Otherwise, search every text-like column of the table, in column order.
+    // Otherwise, search every text-like column of the table, in column order, as the match operator
+    // would: case-insensitive "contains", except that an empty string matches only an empty value
+    // (since every value contains it).
     let mut text_columns: Vec<(usize, String)> = table
         .columns
         .values()
@@ -390,27 +391,34 @@ fn convert_default_text_search(
     if text_columns.is_empty() {
         return Err(msg::no_default_text_search_columns(&table_name));
     }
-    let entries = text_columns
+    let table_alias = match chain_to_table {
+        Some(chain) => scope.join_chain_to_one(&chain),
+        None => scope.get_base_alias().to_owned(),
+    };
+    let is_empty =
+        matches!(&scope.see_through_variables(&term).kind, ExprKind::String(s) if s.is_empty());
+    let term = convert_expr(term, scope)?;
+    let conditions: Vec<SqlExpr> = text_columns
         .into_iter()
         .map(|(_, column_name)| {
-            let comparison = Comparison {
-                left: column(column_name),
-                operator: Operator::Match,
-                right: search_term(),
-            };
-            Expr::new(ExprKind::Comparison(Box::new(comparison)), loc)
+            let column = scope.table_column_expr(&table_alias, &column_name);
+            match is_empty {
+                true => cmp::eq(column, term.clone()),
+                false => scope.options.dialect.text_contains(column, term.clone()),
+            }
         })
         .collect();
-    convert_condition_set(ConditionSet::via_or(entries), scope)
+    Ok(cmp::condition_set(conditions, &Conjunction::Or))
 }
 
 /// The table that the scope's current `path_prefix` resolves to: the base table when there is no
 /// prefix, or the single related record the prefix leads to. Used to scope a default text search to
 /// the right table. Errors (at the prefix) if the prefix does not lead to exactly one related record
-/// (e.g. it ends at a column, or traverses a to-many relationship).
-fn get_prefix_table<'a>(scope: &'a Scope) -> Result<&'a Table, Error> {
+/// (e.g. it ends at a column, or traverses a to-many relationship). Also returns the chain of links
+/// that the prefix follows, if it isn't empty.
+fn get_prefix_table<'a>(scope: &'a Scope) -> Result<(&'a Table, Option<Chain<LinkToOne>>), Error> {
     if scope.path_prefix.is_empty() {
-        return Ok(scope.get_base_table());
+        return Ok((scope.get_base_table(), None));
     }
     // The prefix may have been assembled from paths written in different places (e.g. a scope in
     // the query, and another within the definition of a computed column used inside it), so its
@@ -418,11 +426,14 @@ fn get_prefix_table<'a>(scope: &'a Scope) -> Result<&'a Table, Error> {
     let prefix_loc = scope.scoped_path_loc;
     let clarified = clarify_path(scope.path_prefix.clone(), scope)?;
     match (clarified.head, clarified.tail) {
-        (Some(chain_to_one), None) => Ok(scope
-            .schema
-            .tables
-            .get(&chain_to_one.get_ending_table_id())
-            .unwrap()),
+        (Some(chain_to_one), None) => {
+            let table = scope
+                .schema
+                .tables
+                .get(&chain_to_one.get_ending_table_id())
+                .unwrap();
+            Ok((table, Some(chain_to_one)))
+        }
         _ => Err(msg::scope_is_not_a_single_related_record().at(prefix_loc)),
     }
 }

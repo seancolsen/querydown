@@ -178,15 +178,12 @@ fn infer_path(parts: &[PathPart], scope: &mut Scope) -> ValueType {
             let Some(table) = scope.schema.tables.get(&chain.get_ending_table_id()) else {
                 return ValueType::Unknown;
             };
-            let is_real_column = scope
-                .options
-                .resolve_identifier(&table.column_lookup, &column_name)
-                .is_some();
             match scope.get_computed_column(table.id, &column_name).cloned() {
                 // A computed column at the end of a to-many chain (e.g. `#issues.stage`) has the type
                 // of its definition, evaluated in the context of the table hosting it.
-                Some(expr) if !is_real_column => {
+                Some(expr) => {
                     let expansion = Expansion::ComputedColumn {
+                        table_id: table.id,
                         table: table.written_name(),
                         column: column_name,
                     };
@@ -239,11 +236,9 @@ fn infer_case(case: &Case, scope: &mut Scope) -> ValueType {
 fn infer_call(call: &Call, scope: &mut Scope) -> ValueType {
     let rule = match call.dimension {
         FunctionDimension::Scalar => {
-            // Built-in scalar functions take precedence; otherwise consult a user-defined function,
-            // whose return type is the type of its (inlined) body.
-            if let Some(func) = scope.get_scalar_function(&call.name) {
-                func.return_type.clone()
-            } else if let Some(def) = scope.get_user_function(&call.name).cloned() {
+            // A user-defined function takes the place of a built-in function of the same name. Its
+            // return type is the type of its (inlined) body.
+            if let Some(def) = scope.get_user_function(&call.name).cloned() {
                 // This mirrors `convert_user_function_call`.
                 let globals = scope.globals();
                 let Ok(env) = bind_params(&def.name, def.params, call.args.clone(), globals, scope)
@@ -257,6 +252,8 @@ fn infer_call(call: &Call, scope: &mut Scope) -> ValueType {
                 };
                 let env = bind_assignments(def.body.assignments, env, scope);
                 return scope.with_env(env, |scope| infer_type(&def.body.expr, scope));
+            } else if let Some(func) = scope.get_scalar_function(&call.name) {
+                func.return_type.clone()
             } else {
                 return ValueType::Unknown;
             }

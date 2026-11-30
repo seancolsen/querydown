@@ -36,16 +36,26 @@ use super::{
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Expansion {
     Function(String),
-    ComputedColumn { table: String, column: String },
-    CustomComparison { table: String, name: String },
+    /// A computed column of the table with ID `table_id` (written `table`), named `column`.
+    ComputedColumn {
+        table_id: TableId,
+        table: String,
+        column: String,
+    },
+    /// A custom comparison of the table with ID `table_id` (written `table`), named `name`.
+    CustomComparison {
+        table_id: TableId,
+        table: String,
+        name: String,
+    },
 }
 
 impl Expansion {
     fn code(&self) -> String {
         match self {
             Expansion::Function(name) => format!("`{name}`"),
-            Expansion::ComputedColumn { table, column } => format!("`{table}.{column}`"),
-            Expansion::CustomComparison { table, name } => format!("`{table}.{name}`"),
+            Expansion::ComputedColumn { table, column, .. } => format!("`{table}.{column}`"),
+            Expansion::CustomComparison { table, name, .. } => format!("`{table}.{name}`"),
         }
     }
 
@@ -56,11 +66,11 @@ impl Expansion {
             Expansion::Function(name) => {
                 format!("The function `{name}` calls itself, but functions can't be recursive.")
             }
-            Expansion::ComputedColumn { table, column } => format!(
+            Expansion::ComputedColumn { table, column, .. } => format!(
                 "The computed column `{column}` on the table `{table}` is defined in terms of \
                  itself."
             ),
-            Expansion::CustomComparison { table, name }
+            Expansion::CustomComparison { table, name, .. }
                 if name == DEFAULT_TEXT_SEARCH_COMPARISON_NAME =>
             {
                 format!(
@@ -69,7 +79,7 @@ impl Expansion {
                      without a column to compare it to) is itself a default text search."
                 )
             }
-            Expansion::CustomComparison { table, name } => format!(
+            Expansion::CustomComparison { table, name, .. } => format!(
                 "The custom comparison `{name}` on the table `{table}` is defined in terms of \
                  itself."
             ),
@@ -816,15 +826,50 @@ impl<'a, 'b> Scope<'a, 'b> {
     pub fn enter_expansion(&self, expansion: Expansion) -> Result<ExpansionGuard, Error> {
         let mut state = self.expansion_state.borrow_mut();
         if let Some(index) = state.stack.iter().position(|e| *e == expansion) {
-            return Err(Error::compile(
-                expansion.cycle_message(&state.stack[index..]),
-            ));
+            let err = Error::compile(expansion.cycle_message(&state.stack[index..]));
+            return Err(match self.hidden_by(&expansion) {
+                Some(hint) => err.with_hint(hint),
+                None => err,
+            });
         }
         state.stack.push(expansion);
         Ok(ExpansionGuard {
             state: Rc::clone(&self.expansion_state),
             is_constant: false,
         })
+    }
+
+    /// When `expansion` is a definition that takes the place of a built-in function or a real column
+    /// of the same name, a hint that says so, for an error about the definition referring to itself.
+    /// (Within its own definition, the name refers to the definition, so it can't use what it
+    /// hides.)
+    fn hidden_by(&self, expansion: &Expansion) -> Option<String> {
+        match expansion {
+            Expansion::Function(name) => self
+                .get_scalar_function(name)
+                .map(|_| msg::function_hides_builtin_hint(name)),
+            Expansion::ComputedColumn {
+                table_id, column, ..
+            } => self
+                .hidden_column(*table_id, column)
+                .map(|real| msg::computed_column_hides_column_hint(column, real)),
+            Expansion::CustomComparison { table_id, name, .. } => self
+                .hidden_column(*table_id, name)
+                .map(|real| msg::custom_comparison_hides_column_hint(name, real)),
+        }
+    }
+
+    /// The name of the real column of the table with ID `table_id` that a definition named `name`
+    /// hides, if there is one.
+    fn hidden_column(&self, table_id: TableId, name: &str) -> Option<&'a str> {
+        let table = self.schema.tables.get(&table_id)?;
+        let column_id = self
+            .options
+            .resolve_identifier(&table.column_lookup, name)?;
+        table
+            .columns
+            .get(column_id)
+            .map(|column| column.name.as_str())
     }
 
     /// Records the query's user-defined function definitions. Their bodies are resolved lazily (when
@@ -835,7 +880,9 @@ impl<'a, 'b> Scope<'a, 'b> {
         }
     }
 
-    /// Looks up a user-defined scalar function by name, falling back to parent scopes.
+    /// Looks up a user-defined scalar function by name, falling back to parent scopes. A
+    /// user-defined function takes the place of a built-in function of the same name, so this is
+    /// consulted first.
     pub fn get_user_function(&self, name: &str) -> Option<&FunctionDef> {
         self.user_functions.get(name).or_else(|| {
             self.parent
@@ -866,7 +913,9 @@ impl<'a, 'b> Scope<'a, 'b> {
     }
 
     /// Looks up a computed column's expression by table and column name, using identifier
-    /// resolution for the column name. Falls back to parent scopes.
+    /// resolution for the column name. Falls back to parent scopes. A computed column takes the
+    /// place of a real column of the same name, so this is consulted before the table's columns
+    /// wherever a name written in the query is resolved.
     pub fn get_computed_column(&self, table_id: TableId, column_name: &str) -> Option<&Expr> {
         self.computed_columns
             .get(&table_id)
@@ -910,7 +959,8 @@ impl<'a, 'b> Scope<'a, 'b> {
     }
 
     /// Looks up a custom comparison by table and name, using identifier resolution for the name.
-    /// Falls back to parent scopes.
+    /// Falls back to parent scopes. On the left of a comparison, a custom comparison takes the
+    /// place of a real column of the same name, so this is consulted first there.
     pub fn get_custom_comparison(
         &self,
         table_id: TableId,
@@ -925,7 +975,7 @@ impl<'a, 'b> Scope<'a, 'b> {
             })
     }
 
-    pub fn get_base_table(&self) -> &Table {
+    pub fn get_base_table(&self) -> &'a Table {
         self.base_table
     }
 

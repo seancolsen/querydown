@@ -31,6 +31,8 @@ mod site;
 #[cfg(test)]
 mod tests;
 
+use std::collections::HashMap;
+
 use querydown_parser::ast::{Definitions, TableName};
 use querydown_parser::highlight::{self, Grammar, TokenKind};
 use querydown_parser::{parse_definitions, parse_table_name};
@@ -291,11 +293,27 @@ impl Compiler {
                     let table = &self.schema.tables[table_id];
                     let hosted_by_table =
                         |name: &TableName| self.resolve_table(name) == Some(table.id);
+                    let computed_columns: Vec<_> = definitions
+                        .computed_columns
+                        .iter()
+                        .filter(|def| defined(&def.name) && hosted_by_table(&def.table))
+                        .collect();
+                    // A computed column takes the place of a real column of the same name (even
+                    // within its own definition, where neither is offered).
+                    let computed_names: HashMap<String, ()> = computed_columns
+                        .iter()
+                        .map(|def| (def.name.clone(), ()))
+                        .collect();
+                    items.retain(|item| {
+                        let lookup = || {
+                            self.options
+                                .resolve_identifier(&computed_names, &item.label)
+                        };
+                        item.kind != CompletionKind::Column || lookup().is_none()
+                    });
                     items.extend(
-                        definitions
-                            .computed_columns
-                            .iter()
-                            .filter(|def| defined(&def.name) && hosted_by_table(&def.table))
+                        computed_columns
+                            .into_iter()
                             .filter(|def| found.excluded.as_ref() != Some(&def.name))
                             .map(|def| CompletionItem {
                                 detail: Some("computed".to_string()),
@@ -321,6 +339,13 @@ impl Compiler {
             Target::LinkingColumn { table, from } => self.linking_column_items(table, from),
             Target::ScalarFunction => {
                 let mut items = catalog::scalar_function_items();
+                // A user-defined function takes the place of a built-in function of the same name.
+                items.retain(|item| {
+                    !definitions
+                        .functions
+                        .iter()
+                        .any(|def| defined(&def.name) && def.name == item.label)
+                });
                 items.extend(
                     definitions
                         .functions

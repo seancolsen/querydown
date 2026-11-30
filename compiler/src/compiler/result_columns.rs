@@ -324,7 +324,7 @@ fn handle_glob(glob: ColumnGlob, output: &mut Output, scope: &mut Scope) -> Resu
     let (table, table_alias) = if glob.head.is_empty() {
         (scope.get_base_table(), scope.get_base_alias().to_owned())
     } else {
-        let clarified_path = clarify_path(glob.head, scope)?;
+        let clarified_path = clarify_path(glob.head.clone(), scope)?;
         if let Some(tail) = clarified_path.tail {
             let err = match tail {
                 ClarifiedPathTail::Column(col) => msg::column_glob_after_non_fk_column(&col),
@@ -378,9 +378,25 @@ fn handle_glob(glob: ColumnGlob, output: &mut Output, scope: &mut Scope) -> Resu
     }
 
     for column in table.columns.values().sorted_by_key(|c| c.id) {
-        let expr = scope.table_column_expr(&table_alias, &column.name);
         let alias = column_aliases.get(&column.id).cloned();
         if !hidden_columns.contains(&column.id) {
+            // A computed column takes the place of a real column of the same name, here too.
+            let (expr, output_type) = match scope.get_computed_column(table.id, &column.name) {
+                Some(_) => {
+                    let mut path = glob.head.clone();
+                    path.push(PathPart::new(
+                        PathPartKind::Column(column.name.clone()),
+                        glob.loc,
+                    ));
+                    let path = Expr::new(ExprKind::Path(path), glob.loc);
+                    let output_type = infer_type(&path, scope);
+                    (convert_expr(path, scope)?, output_type)
+                }
+                None => (
+                    scope.table_column_expr(&table_alias, &column.name),
+                    column.r#type.clone(),
+                ),
+            };
             // A glob emits raw table columns, which are not aggregates. In a grouped query each
             // such column must therefore be one of the grouping columns.
             if !grouped_columns.contains(&column.id) {
@@ -396,7 +412,7 @@ fn handle_glob(glob: ColumnGlob, output: &mut Output, scope: &mut Scope) -> Resu
                 .push(column_annotations_map.get(&column.id).cloned());
             output.output_names.push(output_name);
             output.named.push(true);
-            output.output_types.push(column.r#type.clone());
+            output.output_types.push(output_type);
         }
     }
     Ok(())

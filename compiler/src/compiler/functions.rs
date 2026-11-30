@@ -93,16 +93,16 @@ fn convert_scalar_call(
     e: Vec<Expr>,
     s: &mut Scope,
 ) -> Result<SqlExpr, Error> {
-    // Built-in scalar functions take precedence; a user-defined function of the same name is only
-    // consulted if no built-in matches.
-    let result = if let Some(func) = s.get_scalar_function(name) {
+    // A user-defined function takes the place of a built-in function of the same name, so that a
+    // built-in function added later never changes what a query means.
+    let result = if let Some(def) = s.get_user_function(name).cloned() {
+        reject_function_args(&e)?;
+        convert_user_function_call(def, e, s)
+    } else if let Some(func) = s.get_scalar_function(name) {
         if !TAKE_A_FUNCTION.contains(&name) {
             reject_function_args(&e)?;
         }
         (func.call)(e, s)
-    } else if let Some(def) = s.get_user_function(name).cloned() {
-        reject_function_args(&e)?;
-        convert_user_function_call(def, e, s)
     } else {
         Err(unknown_scalar_function(name))
     };

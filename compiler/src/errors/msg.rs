@@ -243,6 +243,51 @@ pub fn constant_refers_to_itself(name: &str) -> Error {
     ))
 }
 
+/// The hint for a function that refers to itself, when it has the name of a built-in function.
+pub fn function_hides_builtin_hint(name: &str) -> String {
+    format!(
+        "The function `{name}` takes the place of the built-in function `{name}`, even within its \
+         own definition. To use the built-in function, give this function another name."
+    )
+}
+
+/// The hint for a computed column that refers to itself, when it has the name of a real column.
+pub fn computed_column_hides_column_hint(name: &str, column: &str) -> String {
+    format!(
+        "The computed column `{name}` takes the place of the real column `{column}`, even within \
+         its own definition. To use the real column, give the computed column another name."
+    )
+}
+
+/// The hint for a custom comparison that refers to itself, when it has the name of a real column.
+pub fn custom_comparison_hides_column_hint(name: &str, column: &str) -> String {
+    format!(
+        "The custom comparison `{name}` takes the place of the real column `{column}` on the left \
+         of a comparison, even within its own definition. To compare the real column, give the \
+         custom comparison another name."
+    )
+}
+
+/// A path that goes on past a computed column, as though the column were a link. `hidden_link` is
+/// the real column that the computed column hides, when that's a link, and the table it links to.
+pub fn path_continues_past_computed_column(
+    name: &str,
+    table: &str,
+    hidden_link: Option<(&str, &str)>,
+) -> Error {
+    let error = Error::compile(format!(
+        "The computed column `{name}` on the table `{table}` isn't a link, so it can only appear \
+         at the end of a path."
+    ));
+    match hidden_link {
+        Some((column, target)) => error.with_hint(format!(
+            "The computed column takes the place of the real column `{column}`, which links to the \
+             table `{target}`. To follow that link, give the computed column another name."
+        )),
+        None => error,
+    }
+}
+
 pub fn aggregate_fn_applied_to_a_path_without_a_column() -> Error {
     Error::compile("A column must be specified when using an aggregate function.")
 }

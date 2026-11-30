@@ -403,6 +403,21 @@ fn computed_columns() {
 }
 
 #[test]
+fn a_computed_column_takes_the_place_of_a_real_column() {
+    let completions = complete("#issues.title = id\n#issues $‸");
+    let title: Vec<_> = completions
+        .items
+        .iter()
+        .filter(|item| item.label == "title")
+        .collect();
+    assert_eq!(title.len(), 1, "offered once");
+    assert_eq!(title[0].kind, CompletionKind::ComputedColumn);
+    // Within its own definition, neither is offered.
+    let completions = complete("#issues.title = ‸\n#issues");
+    assert!(!labels(&completions).contains(&"title"));
+}
+
+#[test]
 fn definition_bodies_are_relative_to_their_table() {
     assert_columns("#users.age = ‸", &USERS);
     assert_columns(
@@ -555,6 +570,18 @@ fn user_defined_functions() {
     let fy = find(&completions, "fiscal_year");
     assert_eq!(fy.kind, CompletionKind::Function);
     assert_eq!(fy.detail.as_deref(), Some("@date @offset => …"));
+}
+
+#[test]
+fn a_user_defined_function_takes_the_place_of_a_built_in_function() {
+    let completions = complete("@@floor = @x => @x * 2\n#issues $id|‸");
+    let floor: Vec<_> = completions
+        .items
+        .iter()
+        .filter(|item| item.label == "floor")
+        .collect();
+    assert_eq!(floor.len(), 1, "offered once");
+    assert_eq!(floor[0].info.as_deref(), Some("User-defined function"));
 }
 
 #[test]

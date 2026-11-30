@@ -163,32 +163,38 @@ fn build_linked_path(
     let mut final_column_name: Option<String> = None;
     let mut first_to_many_end_table_id: Option<TableId> = None;
     let part_count = parts.len();
+    // The computed column that the path has reached, if it has reached one, and the table hosting
+    // it: nothing can follow it.
+    let mut computed_column: Option<(String, &Table)> = None;
     for (index, PathPart { kind, loc }) in parts.into_iter().enumerate() {
         let is_final = index + 1 == part_count;
+        if let Some((name, table)) = &computed_column {
+            return Err(computed_column_followed(name, table, scope).at(loc));
+        }
         let current_table = current_table_opt.ok_or_else(|| msg::no_current_table().at(loc))?;
         match kind {
             PathPartKind::Column(column_name) => {
+                // A computed column takes the place of a real column of the same name (even a
+                // link), and ends the path just like a real non-FK column does. Its name is kept as
+                // written, and whatever consumes the path expands the definition (e.g.
+                // `convert_path`, or `build_cte_select` for an aggregated `#` path).
+                if scope
+                    .get_computed_column(current_table.id, &column_name)
+                    .is_some()
+                {
+                    computed_column = Some((column_name.clone(), current_table));
+                    current_table_opt = None;
+                    final_column_name = Some(column_name);
+                    continue;
+                }
                 let column_id_opt = scope
                     .options
                     .resolve_identifier(&current_table.column_lookup, &column_name)
                     .copied();
                 let Some(column_id) = column_id_opt else {
-                    // A computed column ends the path just like a real (non-FK) column does. Its
-                    // name is kept as written, and whatever consumes the path expands the definition
-                    // (e.g. `convert_path`, or `build_cte_select` for an aggregated `#` path).
-                    if scope
-                        .get_computed_column(current_table.id, &column_name)
-                        .is_none()
-                    {
-                        return Err(msg::col_not_in_table(
-                            &column_name,
-                            &current_table.written_name(),
-                        )
-                        .at(loc));
-                    }
-                    current_table_opt = None;
-                    final_column_name = Some(column_name);
-                    continue;
+                    return Err(
+                        msg::col_not_in_table(&column_name, &current_table.written_name()).at(loc),
+                    );
                 };
                 let link = current_table
                     .forward_links_to_one
@@ -257,6 +263,27 @@ fn build_linked_path(
         column: final_column_name,
         first_to_many_end_table_id,
     })
+}
+
+/// The error for a path that goes on past the computed column `name` of `table`, which may hide a
+/// real column that's a link.
+fn computed_column_followed(name: &str, table: &Table, scope: &Scope) -> Error {
+    let hidden_link = scope
+        .options
+        .resolve_identifier(&table.column_lookup, name)
+        .and_then(|column_id| {
+            let link = table.forward_links_to_one.get(column_id)?;
+            let column = table.columns.get(column_id)?;
+            let target = scope.schema.tables.get(&link.get_end().table_id)?;
+            Some((column.name.as_str(), target.written_name()))
+        });
+    msg::path_continues_past_computed_column(
+        name,
+        &table.written_name(),
+        hidden_link
+            .as_ref()
+            .map(|(column, target)| (*column, target.as_str())),
+    )
 }
 
 /// What the route of a `#table` path part has to lead to.

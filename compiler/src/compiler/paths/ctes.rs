@@ -304,18 +304,20 @@ fn aggregated_value(
     let (expr, env, _guard) = match per_record {
         Some((expr, env)) => (expr, env, None),
         None => {
-            if let Some(column_id) = cte_scope
-                .options
-                .resolve_identifier(&table.column_lookup, column_name)
-            {
-                let column = table.columns.get(column_id).unwrap();
-                return Ok(cte_scope.table_column_expr(alias, &column.name));
-            }
-            let expr = cte_scope
+            // A computed column takes the place of a real column of the same name.
+            let Some(expr) = cte_scope
                 .get_computed_column(table.id, column_name)
                 .cloned()
-                .ok_or_else(|| msg::col_not_in_table(column_name, &table.written_name()))?;
+            else {
+                let column_id = cte_scope
+                    .options
+                    .resolve_identifier(&table.column_lookup, column_name)
+                    .ok_or_else(|| msg::col_not_in_table(column_name, &table.written_name()))?;
+                let column = table.columns.get(column_id).unwrap();
+                return Ok(cte_scope.table_column_expr(alias, &column.name));
+            };
             let guard = cte_scope.enter_expansion(Expansion::ComputedColumn {
+                table_id: table.id,
                 table: table.written_name(),
                 column: column_name.to_owned(),
             })?;
