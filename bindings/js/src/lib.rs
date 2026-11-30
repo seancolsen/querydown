@@ -70,13 +70,21 @@ export interface QuerydownCompileOptions {
  *   `baseTable` passed to `compile_sections` has no location.
  * - `"schema"`: the schema JSON is invalid. Has no `span`.
  * - `"argument"`: some other argument is invalid (e.g. an unknown dialect). Has no `span`.
+ * - `"modification"`: a modification of code (see {@link QuerydownAnalyzer.modify}) can't be made,
+ *   e.g. because the new name is taken, or because the code can't do without what's removed. The
+ *   code itself is fine. Has a `span` when a particular piece of the code (as it was before the
+ *   modification) is at fault.
  *
  * More kinds may be added in the future.
  */
-export type QuerydownErrorKind = "syntax" | "compile" | "schema" | "argument";
+export type QuerydownErrorKind = "syntax" | "compile" | "schema" | "argument" | "modification";
 
-/** The section of a sectioned query (see `compile_sections`) that an error occurred in. */
-export type QuerydownSection = "definitions" | "conditions" | "sorting" | "display";
+/**
+ * The text that an error's `span` is in: one section of a sectioned query (see
+ * `compile_sections`), or, for {@link QuerydownAnalyzer}, the code (when it's a section) or the
+ * `"prelude"` that comes before it.
+ */
+export type QuerydownSection = "prelude" | "definitions" | "conditions" | "sorting" | "display";
 
 /**
  * A location within the source text. `offset` and `column` are measured in UTF-16 code units —
@@ -105,12 +113,10 @@ export interface QuerydownErrorLabel {
 }
 
 /**
- * The error thrown by every exported function on failure. It is a real `Error` (so it has a
- * `stack`, and `instanceof Error` holds), with `name` set to `"QuerydownError"` and the extra
- * properties below. Use {@link is_querydown_error} to narrow a caught value to this type.
+ * What an error says: the properties of a {@link QuerydownError}. A dry run's error (see
+ * {@link QuerydownDryRun}) is a plain object with these properties.
  */
-export interface QuerydownError extends Error {
-  name: "QuerydownError";
+export interface QuerydownErrorDetails {
   /**
    * A one-line description including the section (if any) and location (if any), e.g.
    * ``"Sort section: Unexpected `$`. Expected a sort expression (`\\`) or the end of the input.
@@ -121,15 +127,18 @@ export interface QuerydownError extends Error {
   /** The description of the problem alone, without the section or location. */
   reason: string;
   /**
-   * For `compile_sections`, the section whose text the error's `span` (and its labels' spans)
-   * refers to. A compile error may be in a different section from where the construct at fault
-   * is used: e.g. an unknown column within a constant's definition is reported in the definitions
-   * section, wherever the constant is used. `null` when there is no `span`.
+   * The section whose text the error's `span` (and its labels' spans) refers to: for
+   * `compile_sections`, one of the sections; for {@link QuerydownAnalyzer}, `"prelude"` for the
+   * prelude, or the code's kind when the code is a section. A compile error may be in a different
+   * section from where the construct at fault is used: e.g. an unknown column within a constant's
+   * definition is reported in the definitions section, wherever the constant is used. `null` when
+   * there is no `span`, or when the span is within a whole query.
    */
   section: QuerydownSection | null;
   /**
    * Where in the source the problem is. Relative to the whole query for `compile`, or to the
-   * `section`'s text for `compile_sections`.
+   * `section`'s text: for `compile_sections`, the section's; for {@link QuerydownAnalyzer}, the
+   * prelude's when `section` is `"prelude"`, and the code's otherwise.
    */
   span: SourceSpan | null;
   /** Secondary locations relevant to the problem, each with a note. */
@@ -142,6 +151,17 @@ export interface QuerydownError extends Error {
   hint: string | null;
 }
 
+/**
+ * The error thrown by every exported function on failure. It is a real `Error` (so it has a
+ * `stack`, and `instanceof Error` holds), with `name` set to `"QuerydownError"` and the extra
+ * properties of {@link QuerydownErrorDetails}. Use {@link is_querydown_error} to narrow a caught
+ * value to this type.
+ */
+export interface QuerydownError extends Error, QuerydownErrorDetails {
+  name: "QuerydownError";
+  message: string;
+}
+
 /** Returns true if `value` is a {@link QuerydownError} thrown by this package. */
 export function is_querydown_error(value: unknown): value is QuerydownError;
 
@@ -149,7 +169,7 @@ export function is_querydown_error(value: unknown): value is QuerydownError;
  * Which grammar {@link tokenize} reads source with: a whole query (as passed to `compile`), or one
  * section of a sectioned query (as passed to `compile_sections`).
  */
-export type QuerydownGrammar = "query" | QuerydownSection;
+export type QuerydownGrammar = "query" | "definitions" | "conditions" | "sorting" | "display";
 
 /**
  * The role a {@link QuerydownToken} plays, for syntax highlighting:
@@ -345,6 +365,202 @@ export interface QuerydownCompletions {
   /** Set when the cursor is within an annotation, in which case there are no items. */
   annotation: QuerydownAnnotationPosition | null;
 }
+
+/**
+ * A piece of Querydown code for {@link QuerydownAnalyzer} to analyze or modify, and what kind of
+ * code it is:
+ *
+ * - `"query"`: a whole query, as passed to `compile`.
+ * - `"definitions"`: definitions alone: the definitions section of a query, or a prelude that's
+ *   being modified itself.
+ * - `"conditions"`, `"sorting"`, `"display"`: one section of a query on `baseTable` (a table of the
+ *   database, or a user-defined table of the prelude), as passed to `compile_sections`.
+ */
+export type QuerydownCode =
+  | { kind: "query"; code: string }
+  | { kind: "definitions"; code: string }
+  | { kind: "conditions" | "sorting" | "display"; baseTable: QuerydownTableName; code: string };
+
+/**
+ * Something that code can refer to: what a {@link QuerydownModification} renames or removes, and
+ * what code is found to depend on ({@link QuerydownDependency}).
+ *
+ * `schema` is the names of a schema, outermost first (`["billing"]` for the schema of
+ * `#/billing/invoices`). For a table, it's empty (or left out) for the current schema. A schema
+ * target names a schema other than the current one, along with the schemas nested in it.
+ *
+ * The definition kinds name a definition written at the top of the prelude or of the code, not one
+ * within a subquery. When the prelude and the code both define a name, the target names the
+ * prelude's definition. Names are matched as the compiler matches them: those of constants and
+ * functions exactly, and the others flexibly.
+ *
+ * Properties that a target doesn't have are ignored, so a dependency can be given as a target.
+ */
+export type QuerydownTarget =
+  | { kind: "schema"; schema: string[] }
+  | { kind: "table"; schema?: string[]; table: string }
+  | { kind: "column"; schema?: string[]; table: string; column: string }
+  /** A user-defined constant, `@name = …`. */
+  | { kind: "constant"; name: string }
+  /** A user-defined function, `@@name = …`. */
+  | { kind: "function"; name: string }
+  /** A computed column, `#table.name = …`. */
+  | { kind: "computed-column"; schema?: string[]; table: string; name: string }
+  /** A custom comparison, `#table.name:@value = …`. */
+  | { kind: "custom-comparison"; schema?: string[]; table: string; name: string }
+  /** A user-defined table, `#name = #( … )`. */
+  | { kind: "table-definition"; name: string };
+
+/**
+ * A change to make to a piece of code, with {@link QuerydownAnalyzer.modify}:
+ *
+ * - `"rename"`: refer to `target` by the new `name`, which is only its last name: a table stays in
+ *   its schema, and a column on its table.
+ * - `"remove"`: take out of the code what refers to `target`, which is about to be removed.
+ * - `"set-query-annotation"`: set the annotation of a whole query (`\\\{…}`) to `annotation`, which
+ *   is an object, or remove it (`null`). Only for code of kind `"query"`.
+ * - `"set-column-annotation"`: set the annotation (`@{…}`) of a column of the result to
+ *   `annotation`, which is an object, or remove it (`null`). `column` counts from 0, among the
+ *   columns that {@link QuerydownAnalysis.columns} lists. For code of kind `"query"` or
+ *   `"display"`.
+ */
+export type QuerydownModification =
+  | { kind: "rename"; target: QuerydownTarget; name: string }
+  | { kind: "remove"; target: QuerydownTarget }
+  | { kind: "set-query-annotation"; annotation: AnnotationValue | null }
+  | { kind: "set-column-annotation"; column: number; annotation: AnnotationValue | null };
+
+/**
+ * What {@link QuerydownAnalyzer.modify} did: the whole new text of the code, or `modified: false`
+ * when the modification doesn't concern the code.
+ */
+export type QuerydownModOutcome = { modified: true; code: string } | { modified: false };
+
+/** What {@link QuerydownAnalyzer.analyze} is to find out. Each property is optional. */
+export interface QuerydownAnalysisRequest {
+  /** Whether to list what the code depends on. */
+  dependencies?: boolean;
+  /** Whether to describe the columns of the code's result. */
+  columns?: boolean;
+  /** Modifications to try, without making them. */
+  dryRuns?: QuerydownModification[];
+}
+
+/** Whether a definition is written in the prelude or in the code. */
+export type QuerydownDefinedIn = "prelude" | "code";
+
+/**
+ * Something that code depends on: a {@link QuerydownTarget} (with its `schema` always present), and,
+ * for a definition, where it's written.
+ */
+export type QuerydownDependency =
+  | { kind: "schema"; schema: string[] }
+  | { kind: "table"; schema: string[]; table: string }
+  | { kind: "column"; schema: string[]; table: string; column: string }
+  | { kind: "constant"; name: string; definedIn: QuerydownDefinedIn }
+  | { kind: "function"; name: string; definedIn: QuerydownDefinedIn }
+  | {
+      kind: "computed-column";
+      schema: string[];
+      table: string;
+      name: string;
+      definedIn: QuerydownDefinedIn;
+    }
+  | {
+      kind: "custom-comparison";
+      schema: string[];
+      table: string;
+      name: string;
+      definedIn: QuerydownDefinedIn;
+    }
+  | { kind: "table-definition"; name: string; definedIn: QuerydownDefinedIn };
+
+/**
+ * The kinds of value that the compiler tells apart. `"time"` is a date with a time of day, with or
+ * without a time zone. `"unknown"` is used where the compiler can't tell.
+ */
+export type QuerydownTypeKind =
+  | "text"
+  | "number"
+  | "date"
+  | "time"
+  | "duration"
+  | "boolean"
+  | "array"
+  | "json"
+  | "unknown";
+
+/** A function applied to a column's values: see {@link QuerydownLineage}. */
+export interface QuerydownLineageFunction {
+  /** Whether the function takes one value (`|f`), the values of many records (`%f`), or a window. */
+  cardinality: "scalar" | "aggregate" | "window";
+  name: string;
+}
+
+/**
+ * The column of the database that a result column's values come from, and the functions applied to
+ * them since, innermost first. User-defined functions, computed columns, constants, earlier stages
+ * of a pipeline, and user-defined tables are seen through.
+ */
+export interface QuerydownLineage {
+  /** The names of the table's schema, outermost first. Empty for the current schema. */
+  schema: string[];
+  table: string;
+  column: string;
+  functions: QuerydownLineageFunction[];
+}
+
+/** A column of the result of a query, as {@link QuerydownAnalyzer.analyze} describes it. */
+export interface QuerydownColumn {
+  type: {
+    /** What kind of value the column holds, as far as the compiler can tell. */
+    kind: QuerydownTypeKind;
+    /**
+     * The database's own name for the type (`"text"`, `"timestamptz"`), when the column is a column
+     * of the database as it is: one with a lineage that has no functions.
+     */
+    name: string | null;
+  };
+  /** The alias that the code gives the column (`-> alias`), or `null`. */
+  alias: string | null;
+  /**
+   * Where the values come from, or `null` when they don't come from one column of the database (a
+   * calculation, a literal, a count of records).
+   */
+  lineage: QuerydownLineage | null;
+  /** The column's expression, as compact Querydown code: what would be written after its `$`. */
+  expression: string;
+}
+
+/**
+ * What a modification would do, were it made: change the code, leave it unchanged, or fail with
+ * `error`, a plain object with the properties of a {@link QuerydownError}.
+ */
+export type QuerydownDryRun =
+  | { outcome: "modified" }
+  | { outcome: "unchanged" }
+  | { outcome: "error"; error: QuerydownErrorDetails };
+
+/**
+ * What {@link QuerydownAnalyzer.analyze} found out. Each property is there only when the request
+ * asked for it.
+ */
+export interface QuerydownAnalysis {
+  /**
+   * Everything that the code refers to, itself or through the definitions it uses, including the
+   * columns that link the tables it goes between. Each is listed once: schemas, then tables,
+   * columns, constants, functions, computed columns, custom comparisons, and user-defined tables.
+   * Built-in functions aren't listed.
+   */
+  dependencies?: QuerydownDependency[];
+  /**
+   * The columns of the result (of the last stage of a query), one by one, including those that a
+   * glob like `$*` stands for. Empty for code of kind `"definitions"`.
+   */
+  columns?: QuerydownColumn[];
+  /** The outcome of each modification of the request's `dryRuns`, in order. */
+  dryRuns?: QuerydownDryRun[];
+}
 "#;
 
 #[wasm_bindgen(typescript_custom_section)]
@@ -364,6 +580,18 @@ extern "C" {
     /// The options object passed to `QuerydownCompleter.complete`.
     #[wasm_bindgen(typescript_type = "QuerydownCompletionOptions")]
     pub type JsCompletionOptionsObject;
+
+    /// The code passed to `QuerydownAnalyzer.analyze` and `QuerydownAnalyzer.modify`.
+    #[wasm_bindgen(typescript_type = "QuerydownCode")]
+    pub type JsCodeObject;
+
+    /// The request passed to `QuerydownAnalyzer.analyze`.
+    #[wasm_bindgen(typescript_type = "QuerydownAnalysisRequest")]
+    pub type JsAnalysisRequestObject;
+
+    /// The modification passed to `QuerydownAnalyzer.modify`.
+    #[wasm_bindgen(typescript_type = "QuerydownModification")]
+    pub type JsModificationObject;
 }
 
 /// The `name` given to every error thrown by this package.
@@ -478,12 +706,32 @@ fn make_js_error(message: &str, details: JsErrorDetails) -> JsValue {
     error.into()
 }
 
+/// A `QuerydownError`'s properties as a plain object, with its `message`: how an error is given
+/// within a result (a dry run's), rather than thrown. See `QuerydownErrorDetails` in the
+/// TypeScript declarations above.
+#[derive(Serialize)]
+struct JsErrorObject {
+    message: String,
+    #[serde(flatten)]
+    details: JsErrorDetails,
+}
+
 /// Converts a Querydown [`Error`] into a thrown `QuerydownError`. `source` is the text the error's
 /// spans refer to: the whole query, or the text of the error's section.
 fn to_js_error(err: &Error, source: &str) -> JsValue {
+    let JsErrorObject { message, details } = error_object(err, source);
+    make_js_error(&message, details)
+}
+
+/// The message and the other properties of the `QuerydownError` for a Querydown [`Error`]. `source`
+/// is the text the error's spans refer to.
+fn error_object(err: &Error, source: &str) -> JsErrorObject {
     let kind = match err.kind {
         ErrorKind::Syntax => "syntax",
         ErrorKind::Schema => "schema",
+        ErrorKind::Modification => "modification",
+        // `ErrorKind` is non-exhaustive: a kind added later is reported as a compile error until
+        // it's given a name here.
         _ => "compile",
     };
     let message = match err.section {
@@ -507,7 +755,7 @@ fn to_js_error(err: &Error, source: &str) -> JsValue {
         found: err.found.clone(),
         hint: err.hint.clone(),
     };
-    make_js_error(&message, details)
+    JsErrorObject { message, details }
 }
 
 /// Builds a `QuerydownError` of kind `"argument"`, for invalid arguments other than the query and
@@ -838,6 +1086,184 @@ fn utf16_to_byte_offset(source: &str, offset: usize) -> usize {
     source.len()
 }
 
+/// A piece of code as JavaScript gives it; see `QuerydownCode` in the TypeScript declarations above.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct JsCode {
+    kind: JsCodeKind,
+    code: String,
+    #[serde(default)]
+    base_table: Option<JsTableName>,
+}
+
+#[derive(Deserialize, Clone, Copy, PartialEq, Debug)]
+#[serde(rename_all = "lowercase")]
+enum JsCodeKind {
+    Query,
+    Definitions,
+    Conditions,
+    Sorting,
+    Display,
+}
+
+/// A piece of code to analyze or modify, read from a [`JsCode`] and checked.
+#[derive(Debug, PartialEq)]
+struct CodeInput {
+    kind: JsCodeKind,
+    text: String,
+    /// The base table of a section, and `None` for a query or definitions.
+    base_table: Option<TableName>,
+}
+
+impl CodeInput {
+    /// Checks that a section has its base table. Returns the message of the `"argument"` error to
+    /// throw if not.
+    fn new(code: JsCode) -> Result<CodeInput, String> {
+        let base_table = match code.kind {
+            JsCodeKind::Query | JsCodeKind::Definitions => None,
+            JsCodeKind::Conditions | JsCodeKind::Sorting | JsCodeKind::Display => {
+                let table = code.base_table.and_then(JsTableName::into_table_name);
+                Some(table.ok_or_else(|| {
+                    "Invalid code: a section of a query needs its `baseTable`: a table's name, or \
+                     a list of the names of a schema and a table in it."
+                        .to_string()
+                })?)
+            }
+        };
+        Ok(CodeInput {
+            kind: code.kind,
+            text: code.code,
+            base_table,
+        })
+    }
+
+    fn read(value: JsValue) -> Result<CodeInput, JsValue> {
+        let code: JsCode = serde_wasm_bindgen::from_value(value)
+            .map_err(|e| argument_error(format!("Invalid code: {e}")))?;
+        CodeInput::new(code).map_err(argument_error)
+    }
+
+    fn code(&self) -> Code<'_> {
+        let code = &self.text;
+        match (self.kind, &self.base_table) {
+            (JsCodeKind::Query, _) => Code::Query(code),
+            (JsCodeKind::Definitions, _) => Code::Definitions(code),
+            (JsCodeKind::Conditions, Some(base_table)) => Code::Conditions { base_table, code },
+            (JsCodeKind::Sorting, Some(base_table)) => Code::Sorting { base_table, code },
+            (JsCodeKind::Display, Some(base_table)) => Code::Display { base_table, code },
+            (_, None) => unreachable!("`CodeInput::new` checks that a section has a base table"),
+        }
+    }
+}
+
+/// The text that the locations of `err`, an error about some code and its prelude, are in: the
+/// prelude's when the error names [`Section::Prelude`], and otherwise the code's (which is the
+/// section it names, if it names one).
+fn source_of<'a>(err: &Error, prelude: &'a str, code: &'a str) -> &'a str {
+    match err.section {
+        Some(Section::Prelude) => prelude,
+        _ => code,
+    }
+}
+
+/// Reads an argument from JavaScript with serde, throwing an `"argument"` error that starts with
+/// `what` if it's invalid.
+fn read_argument<T: DeserializeOwned>(value: JsValue, what: &str) -> Result<T, JsValue> {
+    serde_wasm_bindgen::from_value(value)
+        .map_err(|e| argument_error(format!("Invalid {what}: {e}")))
+}
+
+/// Static analysis and code mods for Querydown code against a schema: what code depends on, what
+/// the columns of its result are, and changes to it, such as renaming a column that it refers to.
+/// The schema is parsed once, when the analyzer is created, so create one per schema and reuse it.
+#[wasm_bindgen(js_name = QuerydownAnalyzer)]
+pub struct Analyzer {
+    compiler: Compiler,
+}
+
+#[wasm_bindgen(js_class = QuerydownAnalyzer)]
+impl Analyzer {
+    /// Creates an analyzer for the database described by `schemaJson` (as for `compile`). Throws a
+    /// `QuerydownError` of kind `"schema"` if the schema is invalid.
+    #[wasm_bindgen(constructor)]
+    pub fn new(
+        #[wasm_bindgen(js_name = schemaJson)] schema_json: &str,
+    ) -> Result<Analyzer, JsValue> {
+        // The dialect doesn't affect what code means, or whether it compiles.
+        let compiler = make_compiler(schema_json, "postgres", JsCompileOptions::default())?;
+        Ok(Analyzer { compiler })
+    }
+
+    /// Analyzes `code`, which has the definitions of `prelude` before its own (pass `""` for none),
+    /// and reports what `request` asks for.
+    ///
+    /// Throws a `QuerydownError` if the code or the prelude doesn't parse, or doesn't compile
+    /// against the schema: its `section` is `"prelude"` when the error is in the prelude, and its
+    /// locations are then within the prelude's text. A modification of a dry run that can't be
+    /// made is no failure: its error is in the result. Throws a `QuerydownError` of kind
+    /// `"argument"` for invalid `code` or `request`.
+    #[wasm_bindgen(unchecked_return_type = "QuerydownAnalysis")]
+    pub fn analyze(
+        &self,
+        prelude: &str,
+        code: JsCodeObject,
+        request: JsAnalysisRequestObject,
+    ) -> Result<JsValue, JsValue> {
+        let code = CodeInput::read(code.into())?;
+        let request: AnalysisRequest = read_argument(request.into(), "analysis request")?;
+        let analysis = self
+            .compiler
+            .analyze(prelude, code.code(), &request)
+            .map_err(|e| to_js_error(&e, source_of(&e, prelude, &code.text)))?;
+        let serializer = serde_wasm_bindgen::Serializer::json_compatible();
+        let to_js = |e: serde_wasm_bindgen::Error| JsValue::from(JsError::new(&e.to_string()));
+        let value = analysis.serialize(&serializer).map_err(to_js)?;
+        // A dry run's error is given as the binding gives any error: with its locations in UTF-16,
+        // within the text that it names.
+        if let Some(dry_runs) = &analysis.dry_runs {
+            let js_dry_runs = js_sys::Reflect::get(&value, &"dryRuns".into())?;
+            for (index, dry_run) in dry_runs.iter().enumerate() {
+                let Some(error) = &dry_run.error else {
+                    continue;
+                };
+                let source = source_of(error, prelude, &code.text);
+                let error = error_object(error, source)
+                    .serialize(&serializer)
+                    .map_err(to_js)?;
+                let js_dry_run = js_sys::Reflect::get_u32(&js_dry_runs, index as u32)?;
+                js_sys::Reflect::set(&js_dry_run, &"error".into(), &error)?;
+            }
+        }
+        Ok(value)
+    }
+
+    /// Makes `modification` to `code`, which has the definitions of `prelude` before its own (pass
+    /// `""` for none). Returns `{ modified: true, code }` with the whole new text of the code, or
+    /// `{ modified: false }` if the modification doesn't concern it. The prelude is never changed:
+    /// to modify a prelude, pass it as code of kind `"definitions"`, with no prelude.
+    ///
+    /// Throws a `QuerydownError` if the code or the prelude doesn't parse, or doesn't compile (as
+    /// for `analyze`), or of kind `"modification"` if the modification can't be made. Throws a
+    /// `QuerydownError` of kind `"argument"` for invalid `code` or `modification`.
+    #[wasm_bindgen(unchecked_return_type = "QuerydownModOutcome")]
+    pub fn modify(
+        &self,
+        prelude: &str,
+        code: JsCodeObject,
+        modification: JsModificationObject,
+    ) -> Result<JsValue, JsValue> {
+        let code = CodeInput::read(code.into())?;
+        let modification: Modification = read_argument(modification.into(), "modification")?;
+        let outcome = self
+            .compiler
+            .modify(prelude, code.code(), &modification)
+            .map_err(|e| to_js_error(&e, source_of(&e, prelude, &code.text)))?;
+        outcome
+            .serialize(&serde_wasm_bindgen::Serializer::json_compatible())
+            .map_err(|e| JsError::new(&e.to_string()).into())
+    }
+}
+
 /// Returns true if `value` is a `QuerydownError` thrown by this package. (Its TypeScript signature,
 /// a type guard, is declared in the custom section above.)
 #[wasm_bindgen(skip_typescript)]
@@ -873,6 +1299,148 @@ mod tests {
                 "`QuerydownCompletionKind` is missing {member}"
             );
         }
+    }
+
+    /// Every kind of target and of modification is declared in the TypeScript types, with the
+    /// properties that it serializes to.
+    #[test]
+    fn test_typescript_declares_every_target_and_modification() {
+        let targets = [
+            Target::schema(["s"]),
+            Target::table("t"),
+            Target::column("t", "c"),
+            Target::constant("c"),
+            Target::function("f"),
+            Target::computed_column("t", "c"),
+            Target::custom_comparison("t", "c"),
+            Target::table_definition("t"),
+        ];
+        let modifications = [
+            Modification::rename(Target::table("t"), "u"),
+            Modification::remove(Target::table("t")),
+            Modification::set_query_annotation(None),
+            Modification::set_column_annotation(0, None),
+        ];
+        let targets = targets.iter().map(|t| serde_json::to_value(t).unwrap());
+        let modifications = modifications
+            .iter()
+            .map(|m| serde_json::to_value(m).unwrap());
+        for value in targets.chain(modifications) {
+            let object = value.as_object().unwrap();
+            let kind = object["kind"].as_str().unwrap();
+            let declaration = format!("{{ kind: \"{kind}\";");
+            let line = TS_DECLARATIONS
+                .lines()
+                .find(|line| line.contains(&declaration))
+                .unwrap_or_else(|| panic!("no TypeScript declaration for {value}"));
+            for key in object.keys() {
+                assert!(
+                    line.contains(&format!(" {key}")),
+                    "the declaration of `{kind}` lacks `{key}`: {line}"
+                );
+            }
+        }
+    }
+
+    fn compiler() -> Compiler {
+        let schema = r#"{
+            "tables": [
+                {"name": "t", "columns": [{"name": "id", "type": "integer"}, {"name": "name", "type": "text"}]}
+            ],
+            "links": []
+        }"#;
+        make_compiler(schema, "postgres", JsCompileOptions::default()).unwrap()
+    }
+
+    fn read_code(json: serde_json::Value) -> Result<CodeInput, String> {
+        let code: JsCode = serde_json::from_value(json).map_err(|e| e.to_string())?;
+        CodeInput::new(code)
+    }
+
+    #[test]
+    fn test_code_is_read_by_kind() {
+        let code = read_code(serde_json::json!({"kind": "query", "code": "#t"})).unwrap();
+        assert_eq!(code.code(), Code::Query("#t"));
+        let code = read_code(serde_json::json!({"kind": "definitions", "code": "@a = 1"})).unwrap();
+        assert_eq!(code.code(), Code::Definitions("@a = 1"));
+        let code =
+            read_code(serde_json::json!({"kind": "display", "baseTable": "t", "code": "$id"}))
+                .unwrap();
+        let t = TableName::new("t");
+        assert_eq!(
+            code.code(),
+            Code::Display {
+                base_table: &t,
+                code: "$id"
+            }
+        );
+        let code = read_code(serde_json::json!({
+            "kind": "conditions", "baseTable": ["s", "u"], "code": "id:1"
+        }))
+        .unwrap();
+        let u = TableName::in_schema(vec!["s".to_string()], "u");
+        assert_eq!(
+            code.code(),
+            Code::Conditions {
+                base_table: &u,
+                code: "id:1"
+            }
+        );
+        // A section needs its base table.
+        for json in [
+            serde_json::json!({"kind": "sorting", "code": ""}),
+            serde_json::json!({"kind": "sorting", "baseTable": [], "code": ""}),
+        ] {
+            let error = read_code(json).unwrap_err();
+            assert!(error.contains("`baseTable`"), "{error}");
+        }
+        assert!(read_code(serde_json::json!({"kind": "nope", "code": ""})).is_err());
+    }
+
+    /// An error in the prelude is located within the prelude's text, in UTF-16 code units, and
+    /// one in the code within the code's.
+    #[test]
+    fn test_errors_are_located_in_the_text_they_name() {
+        let compiler = compiler();
+        let prelude = "@a = '😀' + nope";
+        let code = "#t $@a";
+        let error = compiler
+            .analyze(prelude, Code::Query(code), &AnalysisRequest::new())
+            .unwrap_err();
+        assert_eq!(error.section, Some(Section::Prelude));
+        let object = error_object(&error, source_of(&error, prelude, code));
+        let span = object.details.span.unwrap();
+        // `😀` is 4 bytes, but 2 UTF-16 code units.
+        assert_eq!((span.start.offset, span.end.offset), (12, 16));
+        assert_eq!(span.start.column, 13);
+        assert_eq!(object.details.section, Some("prelude"));
+        assert!(
+            object.message.starts_with("Prelude section: "),
+            "{}",
+            object.message
+        );
+
+        let code = "#t '😀' $nope";
+        let error = compiler
+            .analyze("@a = 1", Code::Query(code), &AnalysisRequest::new())
+            .unwrap_err();
+        assert_eq!(error.section, None);
+        let span = error_object(&error, source_of(&error, "@a = 1", code))
+            .details
+            .span
+            .unwrap();
+        assert_eq!((span.start.offset, span.end.offset), (9, 13));
+    }
+
+    #[test]
+    fn test_modification_errors_have_their_own_kind() {
+        let compiler = compiler();
+        let remove = Modification::remove(Target::table("t"));
+        let error = compiler
+            .modify("", Code::Query("#t $id"), &remove)
+            .unwrap_err();
+        let object = error_object(&error, "#t $id");
+        assert_eq!(object.details.kind, "modification");
     }
 
     #[test]

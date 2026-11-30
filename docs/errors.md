@@ -32,6 +32,7 @@ Every error has the same parts, whichever way you run the compiler:
 | Syntax | The source isn't valid Querydown. | Always has a span. |
 | Compile | The source is valid Querydown, but can't be compiled against the schema. For example, it names a column that doesn't exist. | Has a span, which locates the construct at fault: the name of the missing column, the name of an unknown function, and so on. |
 | Schema | The schema JSON is invalid. | No span, because the problem isn't in the query. |
+| Modification | A [code mod](./code-mods.md#modify-code) can't be made: the new name is taken, say, or the code can't do without what's removed. The code itself is fine. | Has a span when a part of the code (as it was before the modification) is at fault. |
 | Argument | Another argument is invalid, such as an unknown dialect. JavaScript only. | No span. |
 
 More kinds may be added, so write code that copes with a kind it doesn't know.
@@ -43,6 +44,8 @@ The one compile error without a span is about a base table that was given separa
 An application can hold a query in sections (definitions, conditions, sorting, and result columns), and compile them together: with [`compile_sections`](./setup/javascript.md#compile_sections) in JavaScript, or with [`Query::from_parts`](./setup/rust.md#compile-a-query-in-sections) in Rust. An error then names the section that it's in, and its span is relative to that section's own text.
 
 An error isn't always in the section where the problem shows up. An unknown column in the definition of a constant is reported in the definitions section, wherever the constant is used.
+
+When you [analyze or modify code](./code-mods.md) along with a [prelude](./code-mods.md#the-prelude), an error in the prelude names the section `prelude`, and its span is relative to the prelude's text. An error in the code names the code's section (none for a whole query), and its span is relative to the code's text.
 
 ## Command line
 
@@ -102,22 +105,22 @@ A failure of the tool itself, such as a schema file that it can't read, prints `
 
 ## Rust
 
-Everything that can fail returns `Result<_, querydown::Error>`: `Compiler::new`, `Compiler::compile`, `Compiler::compile_query`, and the parsing functions (`parse`, `parse_definitions`, `parse_conditions`, `parse_sorting`, and `parse_display`).
+Everything that can fail returns `Result<_, querydown::Error>`: `Compiler::new`, `Compiler::compile`, `Compiler::compile_query`, `Compiler::analyze`, `Compiler::modify`, and the parsing functions (`parse`, `parse_definitions`, `parse_prelude`, `parse_conditions`, `parse_sorting`, and `parse_display`).
 
 An `Error` has these public fields:
 
 | Field | Type | Meaning |
 | -- | -- | -- |
-| `kind` | `ErrorKind` | `Syntax`, `Compile`, or `Schema` |
+| `kind` | `ErrorKind` | `Syntax`, `Compile`, `Schema`, or `Modification` |
 | `message` | `String` | The description of the problem, without its location |
 | `span` | `Option<Span>` | Where in the source the problem is |
-| `section` | `Option<Section>` | For a query [in sections](#errors-in-a-section): the section whose text `span` is relative to |
+| `section` | `Option<Section>` | For a query [in sections](#errors-in-a-section), or code with a prelude: the section whose text `span` is relative to (`Definitions`, `Conditions`, `Sorting`, `Display`, or `Prelude`) |
 | `labels` | `Vec<Label>` | Other relevant places, each with a `span` and a `message` |
 | `expected` | `Vec<String>` | For a syntax error: what would have been accepted at `span`, e.g. `` ["a value", "`]`"] `` |
 | `found` | `Option<String>` | For a syntax error: what was found at `span` instead, e.g. `` "`)`" `` or `"end of input"` |
 | `hint` | `Option<String>` | A suggestion for fixing the problem |
 
-`Error` and `ErrorKind` are `#[non_exhaustive]`, so match on `kind` with a wildcard arm.
+`Error` and `ErrorKind` are `#[non_exhaustive]`, so match on `kind` with a wildcard arm. `Section` isn't, so a `match` on it needs an arm for each section, `Prelude` included.
 
 A `Span` has a `start` and an `end` (exclusive), each a `Position` with:
 
@@ -162,9 +165,9 @@ Every function of the [JavaScript package](./setup/javascript.md) reports failur
 | Property | Type | Meaning |
 | -- | -- | -- |
 | `message` | `string` | One line: the `reason`, after the name of the section if there is one, and before ` (line L, column C)` if the error has a span |
-| `kind` | `"syntax" \| "compile" \| "schema" \| "argument"` | The [kind of error](#kinds-of-error) |
+| `kind` | `"syntax" \| "compile" \| "schema" \| "argument" \| "modification"` | The [kind of error](#kinds-of-error) |
 | `reason` | `string` | The description of the problem alone, without the section or the location |
-| `section` | `QuerydownSection \| null` | For [`compile_sections`](#errors-in-a-section): the section that the error is in |
+| `section` | `QuerydownSection \| null` | For [`compile_sections`](#errors-in-a-section), or the [`QuerydownAnalyzer`](./setup/javascript.md#querydownanalyzer): the section that the error is in |
 | `span` | `SourceSpan \| null` | Where in the source the problem is |
 | `labels` | `QuerydownErrorLabel[]` | Other relevant places, each with a `span` and a `message` |
 | `expected` | `string[]` | For a syntax error: what would have been accepted at `span` |
@@ -176,8 +179,8 @@ Absent values are `null`, never `undefined`.
 Use `is_querydown_error` to tell these errors from any others in a `catch` block. It's a TypeScript type guard.
 
 ```ts
-type QuerydownErrorKind = "syntax" | "compile" | "schema" | "argument";
-type QuerydownSection = "definitions" | "conditions" | "sorting" | "display";
+type QuerydownErrorKind = "syntax" | "compile" | "schema" | "argument" | "modification";
+type QuerydownSection = "prelude" | "definitions" | "conditions" | "sorting" | "display";
 
 interface SourcePosition {
   offset: number; // in UTF-16 code units, from the start of the source

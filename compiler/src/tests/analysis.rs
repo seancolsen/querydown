@@ -621,10 +621,15 @@ fn each_column_of_the_result_is_described() {
             "author.last_seen: time (timestamptz), users.last_seen",
             "author.username|uppercase: text, users.username|uppercase",
             "#comments.created_at%max: time, comments.created_at%max -> latest",
-            "#comments: unknown, none",
+            "#comments: number, none",
             "id+1: number, none",
             "^f\"#{id}\": text, none"
         ]
+    );
+    // A count keeps its type through the stages of a pipeline.
+    assert_eq!(
+        columns("#issues $id $#comments -> n ~~~ $n"),
+        ["n: number, none"]
     );
     assert_eq!(
         columns("#users $birth_date $preferences $team $%%(team\\p id\\s)%row_number"),

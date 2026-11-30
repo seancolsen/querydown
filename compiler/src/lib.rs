@@ -25,8 +25,9 @@
 //! ```
 //!
 //! A compiler can also [analyze](Compiler::analyze) code without running it (what it depends on,
-//! and what the columns of its result are), and [modify](Compiler::modify) it: rename what it
-//! refers to, or set its annotations. See the [`analysis`] and [`codemod`] modules.
+//! and what the columns of its result are), and [modify](Compiler::modify) it: rename or remove
+//! what it refers to, or set its annotations. See the [`analysis`] and [`codemod`] modules, and
+//! the guide to [analysis and code mods](https://querydown.org/docs/code-mods).
 //!
 //! The compiler doesn't connect to a database: what you do with the SQL is up to you. The
 //! [Rust guide](https://querydown.org/docs/setup/rust) shows how to read the annotations that a

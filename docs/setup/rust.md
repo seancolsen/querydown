@@ -146,6 +146,22 @@ Each section has a parser of its own, so the syntax of one can't leak into anoth
 
 A query assembled this way has one stage and no [query annotation](../language.md#query-level-annotations).
 
+## Print a syntax tree as code
+
+`querydown::print` does the opposite of parsing: it turns a syntax tree back into Querydown code. Use it to show a query that your application has built or changed as a tree, or to write it back to storage.
+
+```rust
+use querydown::{parse, print};
+
+let query = parse("#issues  status : open\n  $title   $author.username")?;
+assert_eq!(print::query(&query), "#issues status:open $title $author.username");
+```
+
+- There's a function for each parser: `print::query`, `print::definitions`, `print::conditions`, `print::sorting`, and `print::display`, and `print::table_name` for what `parse_table_name` reads. Others print a part of a tree: `print::expr`, `print::result_column`, `print::column_spec`, and `print::annotation`. `print::identifier` writes a table's or a column's name, within backticks only if it needs them.
+- The code is compact: it's on one line, with one space between entries, and parentheses and backticks only where they're needed.
+- What's printed parses back to the same tree, but it isn't the code as it was written: the tree doesn't keep comments, and shorthands are written out in full (`a:1,b:2` as `[a:1 b:2]`, and the nesting group `$author.( $username $email )` as `$author.username $author.email`).
+- A tree put together by hand can hold what no code says, such as a case expression on the right of a comparison. It's printed as near as it can be, but won't parse back to the same tree.
+
 ## Highlight and complete queries
 
 The crate also has what an editor needs, built on the same parser as the compiler:
@@ -164,6 +180,73 @@ for item in &completions.items {
 ```
 
 Offsets are in bytes, as usual for Rust strings. If your editor is CodeMirror, the [CodeMirror package](./codemirror.md) has already done this work for you.
+
+## Analyze and modify code
+
+If your application stores Querydown code, such as saved queries, the compiler can tell you what the code depends on, and change it for you when the database changes. [Analysis and code mods](../code-mods.md) explains what each call does.
+
+1. Say what kind of code you have, with a `Code`:
+
+    ```rust
+    use querydown::{ast::TableName, Code};
+
+    let code = Code::Query("#issues $title $author.username");
+
+    // A section of a query has its base table.
+    let issues = TableName::new("issues");
+    let display = Code::Display { base_table: &issues, code: "$title $author.handle" };
+    ```
+
+    The others are `Code::Definitions` (definitions alone, such as a prelude), `Code::Conditions`, and `Code::Sorting`.
+
+1. Analyze the code, asking for what you want to know:
+
+    ```rust
+    use querydown::AnalysisRequest;
+
+    let request = AnalysisRequest::new().with_dependencies().with_columns();
+    let analysis = compiler.analyze("", code, &request)?;
+    for dependency in analysis.dependencies.unwrap() {
+        println!("{:?}", dependency.target); // Table { schema: [], table: "issues" }, …
+    }
+    ```
+
+    The first argument is the [prelude](../code-mods.md#the-prelude): definitions that come before the code's own, or `""` for none.
+
+1. Modify the code, with a `Modification` of a `Target`:
+
+    ```rust
+    use querydown::{ModOutcome, Modification, Target};
+
+    let rename = Modification::rename(Target::computed_column("users", "handle"), "nickname");
+    let prelude = "#users.handle = username|lowercase";
+    match compiler.modify(prelude, display, &rename)? {
+        ModOutcome::Modified(new_code) => println!("{new_code}"), // "$title $author.nickname"
+        ModOutcome::Unchanged => {}
+    }
+    ```
+
+1. Modify the prelude too, if it might be concerned. A modification never changes the prelude, so modify it as `Code::Definitions`, with no prelude of its own:
+
+    ```rust
+    let outcome = compiler.modify("", Code::Definitions(prelude), &rename)?;
+    assert_eq!(outcome.code(), Some("#users.nickname = username|lowercase"));
+    ```
+
+The types are in the `querydown::analysis` and `querydown::codemod` modules, and the main ones are at the crate's root too:
+
+| Type | What it is |
+| -- | -- |
+| `Code` | A piece of code, and its kind |
+| `Target` | Something that code can refer to. Make one with `Target::schema`, `table`, `column`, `constant`, `function`, `computed_column`, `custom_comparison`, or `table_definition`, and add `.in_schema(["billing"])` for a table in another schema. |
+| `Modification` | `Modification::rename(target, name)`, `remove(target)`, `set_query_annotation(annotation)`, or `set_column_annotation(column, annotation)` |
+| `ModOutcome` | `Modified(String)`, with the new text of the code, or `Unchanged` |
+| `AnalysisRequest` | What to analyze: `new()`, then `with_dependencies()`, `with_columns()`, and `with_dry_run(modification)` |
+| `Analysis` | Its `dependencies` (each a `Dependency`, of a `target` and, for a definition, where it's `defined_in`), `columns` (each a `Column`), and `dry_runs` (each a `DryRun`, of an `outcome` and an `error`), each `Some` if it was asked for |
+
+`Target`, `Modification`, and `AnalysisRequest` implement `serde::Deserialize`, and `Analysis` and `ModOutcome` implement `serde::Serialize`, in the JSON that the [JavaScript package](./javascript.md#querydownanalyzer) uses. So a front end can send a modification to your server as JSON, and get the analysis back as JSON.
+
+Both functions return an [error](../errors.md#rust) when the code or the prelude doesn't parse or compile: its `section` is `Some(Section::Prelude)` when the error is in the prelude, and its span is then within the prelude's text. `modify` returns an error of the kind `ErrorKind::Modification` when the modification can't be made. To parse a prelude yourself, use `querydown::parse_prelude`, which reads definitions as `parse_definitions` does, with locations that name `Section::Prelude`.
 
 ## What's missing
 

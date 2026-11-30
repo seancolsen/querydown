@@ -226,6 +226,138 @@ The completer's memory is released when it's garbage collected. Call `free()` to
 
 For CodeMirror, the [CodeMirror package](./codemirror.md#add-autocompletion) turns the completer into autocompletion, and completes annotations too, from a JSON Schema.
 
+### `QuerydownAnalyzer`
+
+```ts
+class QuerydownAnalyzer {
+  constructor(schemaJson: string);
+  analyze(prelude: string, code: QuerydownCode, request: QuerydownAnalysisRequest): QuerydownAnalysis;
+  modify(prelude: string, code: QuerydownCode, modification: QuerydownModification): QuerydownModOutcome;
+  free(): void;
+}
+```
+
+Analyzes Querydown code without running it, and modifies it: for an application that stores code, such as saved queries, and needs to know what it depends on, or to keep it working when the database changes. [Analysis and code mods](../code-mods.md) explains what each call does. Create one analyzer for each schema and reuse it, since creating it parses the schema.
+
+```ts
+import { QuerydownAnalyzer, type QuerydownCode } from "querydown-js";
+
+const analyzer = new QuerydownAnalyzer(schemaJson);
+const code: QuerydownCode = { kind: "query", code: "#issues $title $author.username" };
+
+analyzer.analyze("", code, { dependencies: true, columns: true });
+// { dependencies: [ { kind: "table", schema: [], table: "issues" }, …,
+//     { kind: "column", schema: [], table: "users", column: "username" } ],
+//   columns: [ { type: { kind: "text", name: "text" }, alias: null, expression: "title",
+//     lineage: { schema: [], table: "issues", column: "title", functions: [] } }, … ] }
+
+analyzer.modify("", code, {
+  kind: "rename",
+  target: { kind: "column", table: "users", column: "username" },
+  name: "login",
+});
+// { modified: true, code: "#issues $title $author.login" }
+```
+
+The first argument of both is the [prelude](../code-mods.md#the-prelude): definitions that come before the code's own, or `""` for none. `modify` never changes the prelude. To change the prelude too, modify it as code of the kind `"definitions"`, with no prelude:
+
+```ts
+const prelude = "#users.handle = username|lowercase";
+const rename = {
+  kind: "rename",
+  target: { kind: "computed-column", table: "users", name: "handle" },
+  name: "nickname",
+} as const;
+
+analyzer.modify(prelude, { kind: "display", baseTable: "issues", code: "$title $author.handle" }, rename);
+// { modified: true, code: "$title $author.nickname" }
+analyzer.modify("", { kind: "definitions", code: prelude }, rename);
+// { modified: true, code: "#users.nickname = username|lowercase" }
+```
+
+The `code` is an object with the code's `kind` and its text:
+
+| `kind` | Other properties | The code is… |
+| -- | -- | -- |
+| `"query"` | `code` | A whole query, as for [`compile`](#compile) |
+| `"definitions"` | `code` | Definitions alone: a definitions section, or a prelude |
+| `"conditions"`, `"sorting"`, or `"display"` | `baseTable`, `code` | One section of a query on `baseTable`, as for [`compile_sections`](#compile_sections). `baseTable` is a table of the database or a user-defined table of the prelude. |
+
+`analyze` returns what the `request` asks for, of `dependencies: true`, `columns: true`, and `dryRuns`, a list of modifications to try. Each is a property of the result only when it's asked for. See [analyze code](../code-mods.md#analyze-code).
+
+`modify` returns `{ modified: true, code }`, with the whole new text of the code, or `{ modified: false }` when the modification doesn't concern the code. See [modify code](../code-mods.md#modify-code).
+
+Both throw a [`QuerydownError`](../errors.md#javascript):
+
+- of the kind `"syntax"` or `"compile"` when the code or the prelude doesn't parse or compile. Its `section` is `"prelude"` when the error is in the prelude, and its span is then within the prelude's text. Otherwise, its span is within the code's text.
+- of the kind `"modification"`, from `modify`, when the modification can't be made. In a dry run, such an error is the dry run's `error` instead, a plain object with the same properties as a `QuerydownError`.
+- of the kind `"argument"` when the `code`, the `request`, or the `modification` isn't valid.
+
+The types, which the package declares in full, with comments:
+
+```ts
+type QuerydownCode =
+  | { kind: "query"; code: string }
+  | { kind: "definitions"; code: string }
+  | { kind: "conditions" | "sorting" | "display"; baseTable: string | string[]; code: string };
+
+type QuerydownTarget =
+  | { kind: "schema"; schema: string[] }
+  | { kind: "table"; schema?: string[]; table: string }
+  | { kind: "column"; schema?: string[]; table: string; column: string }
+  | { kind: "constant"; name: string }
+  | { kind: "function"; name: string }
+  | { kind: "computed-column"; schema?: string[]; table: string; name: string }
+  | { kind: "custom-comparison"; schema?: string[]; table: string; name: string }
+  | { kind: "table-definition"; name: string };
+
+type QuerydownModification =
+  | { kind: "rename"; target: QuerydownTarget; name: string }
+  | { kind: "remove"; target: QuerydownTarget }
+  | { kind: "set-query-annotation"; annotation: AnnotationValue | null }
+  | { kind: "set-column-annotation"; column: number; annotation: AnnotationValue | null };
+
+type QuerydownModOutcome = { modified: true; code: string } | { modified: false };
+
+interface QuerydownAnalysisRequest {
+  dependencies?: boolean;
+  columns?: boolean;
+  dryRuns?: QuerydownModification[];
+}
+
+interface QuerydownAnalysis {
+  // A target, with its `schema` (if it has one) always present, and `definedIn: "prelude" | "code"`
+  // for a definition. You can pass one as the target of a modification.
+  dependencies?: QuerydownDependency[];
+  columns?: QuerydownColumn[];
+  dryRuns?: QuerydownDryRun[];
+}
+
+interface QuerydownColumn {
+  type: { kind: QuerydownTypeKind; name: string | null };
+  alias: string | null;
+  lineage: QuerydownLineage | null;
+  expression: string;
+}
+
+type QuerydownTypeKind =
+  | "text" | "number" | "date" | "time" | "duration" | "boolean" | "array" | "json" | "unknown";
+
+interface QuerydownLineage {
+  schema: string[];
+  table: string;
+  column: string;
+  functions: { cardinality: "scalar" | "aggregate" | "window"; name: string }[];
+}
+
+type QuerydownDryRun =
+  | { outcome: "modified" }
+  | { outcome: "unchanged" }
+  | { outcome: "error"; error: QuerydownErrorDetails }; // The properties of a `QuerydownError`
+```
+
+The analyzer's memory is released when it's garbage collected. Call `free()` to release it sooner.
+
 ### `is_querydown_error`
 
 ```ts

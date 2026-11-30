@@ -2,8 +2,9 @@
 
 The [Querydown](https://querydown.org) compiler, built to WebAssembly. It lets a JavaScript or
 TypeScript application compile Querydown queries into SQL in a browser, with no server involved, or
-in Node.js. It also provides the tokenizer and the completion engine that editors build on. It comes
-with TypeScript types.
+in Node.js. It also provides the tokenizer and the completion engine that editors build on, and
+static analysis and code mods for applications that store Querydown code. It comes with TypeScript
+types.
 
 Querydown is a language for writing relational database queries that compile to SQL, succinct and
 safe enough for the power users of an application to write.
@@ -29,7 +30,9 @@ Node.js, pass `init()` the contents of the `.wasm` file instead of its URL.
 
 - [JavaScript](https://querydown.org/docs/setup/javascript): how to load the compiler, and every
   function the package exports (`compile`, `compile_sections`, `introspection_sql`, `tokenize`,
-  `QuerydownCompleter`, `is_querydown_error`)
+  `QuerydownCompleter`, `QuerydownAnalyzer`, `is_querydown_error`)
+- [Analysis and code mods](https://querydown.org/docs/code-mods): what `QuerydownAnalyzer` finds out
+  about code, and how it changes code when your database changes
 - [Errors](https://querydown.org/docs/errors#javascript): the `QuerydownError` that those functions
   throw
 - [Introspection](https://querydown.org/docs/setup/introspection): how to describe your database to

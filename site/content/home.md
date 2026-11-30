@@ -50,6 +50,8 @@ Database dialects
 
 The compiler doesn't connect to your database or run anything. What you do with the SQL is up to you.
 
+The compiler can also [analyze and modify](../../docs/code-mods.md) Querydown code, so that your application can find out what a saved query depends on, and update it when a column is renamed or removed.
+
 <!-- features -->
 
 ## Language features at a glance

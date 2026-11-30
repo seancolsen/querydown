@@ -48,6 +48,7 @@ export const DOCS: NavGroup = {
     page('Language', '/docs/language'),
     page('Functions', '/docs/functions'),
     page('Errors', '/docs/errors'),
+    page('Analysis and code mods', '/docs/code-mods'),
     page('Cheat sheet', '/docs/cheat-sheet'),
     page('Sample schema', '/docs/sample-schema'),
   ],

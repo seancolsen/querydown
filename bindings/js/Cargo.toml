@@ -28,4 +28,5 @@ js-sys = "0.3"
 # Must stay paired with `wasm-bindgen` above: the runner discovers registered tests via a protocol
 # that changes between releases, so a mismatched pair silently reports "no tests to run".
 wasm-bindgen-test = "0.3.76"
+serde_json = "1.0"
 

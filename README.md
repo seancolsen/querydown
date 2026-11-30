@@ -106,6 +106,7 @@ The compiler doesn't connect to your database or run anything. What you do with 
 | **Ways to run the compiler** | A [Rust crate](./docs/setup/rust.md), a [JavaScript package](./docs/setup/javascript.md) (WebAssembly), and a [command line tool](./docs/setup/cli.md) |
 | **SQL dialects** | PostgreSQL and DuckDB |
 | **Editor support** | Syntax highlighting and autocompletion for [CodeMirror 6](./docs/setup/codemirror.md) |
+| **For applications** | [Analysis and code mods](./docs/code-mods.md): what a query depends on and what its result's columns are, and changes to stored queries when the database changes |
 | **Language features** | Intuitive joins, math, functions, aggregations, custom display columns, complex comparisons, window functions, unions, pipelines, annotations, comments, variables, and user-defined functions. See the [language docs](./docs/language.md). |
 
 ## Status

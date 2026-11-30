@@ -581,3 +581,174 @@ fn tables_in_other_schemas() {
         .expect("completes");
     assert_eq!(item_labels(&completions), ["id", "t"]);
 }
+
+/// A schema of two linked tables, for the analyzer.
+const LINKED_SCHEMA: &str = r#"{
+  "tables": [
+    {
+      "name": "issues",
+      "columns": [
+        { "name": "id", "type": "integer" },
+        { "name": "title", "type": "text" },
+        { "name": "author", "type": "integer" }
+      ]
+    },
+    {
+      "name": "users",
+      "columns": [{ "name": "id", "type": "integer" }, { "name": "username", "type": "varchar" }]
+    }
+  ],
+  "links": [
+    {
+      "from": { "table": "issues", "column": "author" },
+      "to": { "table": "users", "column": "id" },
+      "unique": false
+    }
+  ]
+}"#;
+
+fn analyzer() -> querydown_js::Analyzer {
+    querydown_js::Analyzer::new(LINKED_SCHEMA).expect("the schema is valid")
+}
+
+/// Parses JSON into a JS value, as JavaScript would pass it.
+fn json(text: &str) -> JsValue {
+    js_sys::JSON::parse(text).expect("valid JSON")
+}
+
+/// Serializes a JS value as JSON, to compare it whole.
+fn to_json(value: &JsValue) -> String {
+    js_sys::JSON::stringify(value).unwrap().as_string().unwrap()
+}
+
+#[wasm_bindgen_test]
+fn analyzer_analyzes_code() {
+    let analysis = analyzer()
+        .analyze(
+            "@@shout = @x => @x|uppercase",
+            json(r##"{"kind": "query", "code": "#issues $author.username|shout -> who"}"##)
+                .unchecked_into(),
+            json(r#"{"dependencies": true, "columns": true}"#).unchecked_into(),
+        )
+        .expect("analyzes");
+    assert_eq!(
+        to_json(&get(&analysis, "dependencies")),
+        concat!(
+            r#"[{"kind":"table","schema":[],"table":"issues"},"#,
+            r#"{"kind":"table","schema":[],"table":"users"},"#,
+            r#"{"kind":"column","schema":[],"table":"issues","column":"author"},"#,
+            r#"{"kind":"column","schema":[],"table":"users","column":"id"},"#,
+            r#"{"kind":"column","schema":[],"table":"users","column":"username"},"#,
+            r#"{"kind":"function","name":"shout","definedIn":"prelude"}]"#,
+        )
+    );
+    assert_eq!(
+        to_json(&get(&analysis, "columns")),
+        concat!(
+            r#"[{"type":{"kind":"text","name":null},"alias":"who","#,
+            r#""lineage":{"schema":[],"table":"users","column":"username","#,
+            r#""functions":[{"cardinality":"scalar","name":"uppercase"}]},"#,
+            r#""expression":"author.username|shout"}]"#,
+        )
+    );
+    // What wasn't asked for isn't there.
+    assert!(get(&analysis, "dryRuns").is_undefined());
+}
+
+#[wasm_bindgen_test]
+fn analyzer_modifies_code() {
+    let rename = || {
+        json(r#"{"kind": "rename", "target": {"kind": "column", "table": "users", "column": "username"}, "name": "login"}"#)
+            .unchecked_into()
+    };
+    let code = json(
+        r#"{"kind": "display", "baseTable": "issues", "code": "$title // ✅\n$author.username"}"#,
+    );
+    let outcome = analyzer()
+        .modify("", code.unchecked_into(), rename())
+        .expect("modifies");
+    assert_eq!(
+        to_json(&outcome),
+        r#"{"modified":true,"code":"$title // ✅\n$author.login"}"#
+    );
+
+    let code = json(r##"{"kind": "query", "code": "#issues $title"}"##);
+    let outcome = analyzer()
+        .modify("", code.unchecked_into(), rename())
+        .expect("modifies");
+    assert_eq!(to_json(&outcome), r#"{"modified":false}"#);
+
+    let annotate =
+        json(r#"{"kind": "set-column-annotation", "column": 0, "annotation": {"width": 100}}"#);
+    let code = json(r##"{"kind": "query", "code": "#issues $title"}"##);
+    let outcome = analyzer()
+        .modify("", code.unchecked_into(), annotate.unchecked_into())
+        .expect("modifies");
+    assert_eq!(
+        to_json(&outcome),
+        r##"{"modified":true,"code":"#issues $title @{width:100}"}"##
+    );
+}
+
+#[wasm_bindgen_test]
+fn analyzer_errors() {
+    // An error in the prelude is located within the prelude, in UTF-16 code units.
+    let err = thrown(analyzer().analyze(
+        "@a = '😀' + nope",
+        json(r##"{"kind": "query", "code": "#issues $@a"}"##).unchecked_into(),
+        json("{}").unchecked_into(),
+    ));
+    assert_eq!(get_str(&err, "kind"), "compile");
+    assert_eq!(get_str(&err, "section"), "prelude");
+    assert_eq!(get_num(&err, "span.start.offset"), 12.0);
+    assert!(get_str(&err, "message").starts_with("Prelude section: "));
+
+    // A modification that can't be made.
+    let remove = json(r#"{"kind": "remove", "target": {"kind": "table", "table": "issues"}}"#);
+    let err = thrown(analyzer().modify(
+        "",
+        json(r##"{"kind": "query", "code": "#issues $id"}"##).unchecked_into(),
+        remove.clone().unchecked_into(),
+    ));
+    assert!(querydown_js::is_querydown_error(&err));
+    assert_eq!(get_str(&err, "kind"), "modification");
+    assert!(get(&err, "section").is_null());
+    assert_eq!(get_num(&err, "span.start.offset"), 0.0);
+
+    // In a dry run, the same error is a plain object of the same shape.
+    let request = js_sys::Object::new();
+    js_sys::Reflect::set(&request, &"dryRuns".into(), &js_sys::Array::of1(&remove)).unwrap();
+    let analysis = analyzer()
+        .analyze(
+            "",
+            json(r##"{"kind": "query", "code": "#issues $id"}"##).unchecked_into(),
+            JsValue::from(request).unchecked_into(),
+        )
+        .expect("analyzes");
+    let dry_run = get(&analysis, "dryRuns.0");
+    assert_eq!(get_str(&dry_run, "outcome"), "error");
+    let error = get(&dry_run, "error");
+    assert!(!error.is_instance_of::<js_sys::Error>());
+    assert_eq!(get_str(&error, "kind"), "modification");
+    assert_eq!(get_str(&error, "message"), get_str(&err, "message"));
+    assert_eq!(get_str(&error, "reason"), get_str(&err, "reason"));
+    assert_eq!(to_json(&get(&error, "span")), to_json(&get(&err, "span")));
+    assert!(get(&error, "section").is_null());
+    assert!(get(&error, "hint").is_null() || get(&error, "hint").is_string());
+
+    // Invalid arguments.
+    for (code, modification) in [
+        (
+            r#"{"kind": "sorting", "code": ""}"#,
+            r#"{"kind": "remove", "target": {"kind": "table", "table": "t"}}"#,
+        ),
+        (r#"{"kind": "query", "code": ""}"#, r#"{"kind": "nope"}"#),
+    ] {
+        let err = thrown(analyzer().modify(
+            "",
+            json(code).unchecked_into(),
+            json(modification).unchecked_into(),
+        ));
+        assert_eq!(get_str(&err, "kind"), "argument");
+    }
+}

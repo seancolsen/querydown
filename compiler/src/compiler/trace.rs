@@ -1261,6 +1261,15 @@ fn column_path(head: &[PathPart], name: &str) -> Expr {
     ExprKind::Path(parts).into()
 }
 
+/// Whether `expr` is a path that ends at many related records, whose value is their count.
+fn counts_records(expr: &Expr) -> bool {
+    matches!(
+        &expr.kind,
+        ExprKind::Path(parts)
+            if matches!(parts.last().map(|p| &p.kind), Some(PathPartKind::TableWithMany(_)))
+    )
+}
+
 /// Describes the result column written as `expr` with `alias` (if it has one), whose type the
 /// compiler inferred to be `value_type`. `origin` is where it comes from.
 pub(super) fn spec_column(
@@ -1291,6 +1300,8 @@ pub(super) fn spec_column(
         // The type of a column of the stage before is known better than the compiler lets on
         // (see `build_pipeline_table`).
         (ValueType::Unknown, Some(PathEnd::Derived(trace))) => trace.value_type.clone(),
+        // A path that ends at many related records, as in `$#comments`, counts them.
+        (ValueType::Unknown, _) if counts_records(expr) => ValueType::Number,
         // So is that of a column of the database that the compiler had no need to look up, such
         // as a foreign key column at the end of a path.
         (ValueType::Unknown, _) => lineage
