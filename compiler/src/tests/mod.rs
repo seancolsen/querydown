@@ -21,6 +21,7 @@ mod errors;
 mod grouping;
 mod introspection;
 mod linked_record_comparison;
+mod print_round_trip;
 mod result_column_nesting;
 mod schemas;
 mod scoped_comparison;

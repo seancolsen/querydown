@@ -61,3 +61,15 @@ pub use querydown_parser::{
 };
 // Re-exported so that consumers can classify Querydown source for syntax highlighting.
 pub use querydown_parser::highlight;
+/// Turns syntax trees back into Querydown code: the reverse of [`parse`] and the other parsing
+/// functions. See the [module documentation](mod@print) for what it prints, and for what it
+/// guarantees about parsing its output again.
+///
+/// ```
+/// use querydown::{parse, print};
+///
+/// let query = parse("#issues  status : open\n  $title   $author.username").unwrap();
+/// assert_eq!(print::query(&query), "#issues status:open $title $author.username");
+/// ```
+#[doc(inline)]
+pub use querydown_parser::print;

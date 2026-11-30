@@ -12,6 +12,7 @@ mod render;
 pub mod ast;
 pub mod error;
 pub mod highlight;
+pub mod print;
 pub mod tokens;
 
 pub use error::{Error, ErrorKind, Label, Position, Section, Span};
