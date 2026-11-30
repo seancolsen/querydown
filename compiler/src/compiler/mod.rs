@@ -68,7 +68,6 @@ pub struct Compiler {
     schema: Schema,
     /// The description of the database that `schema` was built from, from which the schema of the
     /// database with something renamed or removed can be derived (see [`crate::schema::edit`]).
-    #[allow(dead_code)] // Until the analysis of code uses it (see `trace`).
     primitive_schema: PrimitiveSchema,
 }
 
@@ -93,9 +92,8 @@ impl Compiler {
     }
 }
 
-// Nothing but the tests uses these yet: they're the groundwork for analyzing and modifying code.
-// Remove the `allow` once something does.
-#[allow(dead_code)]
+/// What the analysis and the modification of code are built on (see [`crate::analysis`] and
+/// [`crate::codemod`]).
 impl Compiler {
     pub(crate) fn options(&self) -> &Options {
         &self.options
@@ -117,13 +115,31 @@ impl Compiler {
         Schema::try_from(self.primitive_schema.edited(edit))
     }
 
+    /// A compiler for the database as it would be with `edit` made to it, with the given options.
+    #[cfg(test)]
+    pub(crate) fn with_edited_schema(
+        &self,
+        edit: SchemaEdit,
+        options: Options,
+    ) -> Result<Compiler, Error> {
+        let primitive_schema = self.primitive_schema.edited(edit);
+        let schema = Schema::try_from(primitive_schema.clone())?;
+        Ok(Compiler {
+            options,
+            schema,
+            primitive_schema,
+        })
+    }
+
     /// Traces `query`: compiles it as [`Compiler::compile_query`] does, and reports what it refers
     /// to and what the columns of its result are. See [`trace::trace`].
+    #[cfg(test)]
     pub(crate) fn trace(&self, query: Query, forced: Forced) -> Result<trace::Trace, Error> {
         trace::trace(&self.options, &self.schema, query, forced)
     }
 
     /// Traces definitions that have no query. See [`trace::trace_definitions`].
+    #[cfg(test)]
     pub(crate) fn trace_definitions(
         &self,
         definitions: &Definitions,
@@ -205,6 +221,14 @@ impl Compiler {
         let stage = compile_pipeline(cx, query, &user_tables.tables, true)?;
         Ok(stage.output_names)
     }
+}
+
+pub(crate) use self::scope::is_builtin_constant;
+
+/// Whether `name` is the name of a built-in function that's applied to one value (`|name`): what
+/// a user-defined function of that name would take the place of.
+pub(crate) fn is_builtin_scalar_function(name: &str) -> bool {
+    functions::get_standard_scalar_functions().contains_key(name)
 }
 
 /// What every part of a query is compiled with.

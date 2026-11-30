@@ -1,8 +1,9 @@
 use std::fmt;
 use std::ops::Deref;
 
+use serde::de::{MapAccess, SeqAccess, Visitor};
 use serde::ser::{SerializeMap, SerializeSeq};
-use serde::{Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::error::{Position, Section, Span};
 use crate::tokens::LITERAL_NULL;
@@ -226,6 +227,97 @@ impl Serialize for AnnotationValue {
                 map.end()
             }
         }
+    }
+}
+
+impl<'de> Deserialize<'de> for AnnotationValue {
+    /// Reads a value from its JSON form: the reverse of how it's serialized. A number is kept as
+    /// the plainest way of writing it (`100`, `-2.5`), without an exponent, and the entries of an
+    /// object stay in order.
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct ValueVisitor;
+
+        impl<'de> Visitor<'de> for ValueVisitor {
+            type Value = AnnotationValue;
+
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a JSON value")
+            }
+
+            fn visit_unit<E>(self) -> Result<AnnotationValue, E> {
+                Ok(AnnotationValue::Null)
+            }
+
+            fn visit_none<E>(self) -> Result<AnnotationValue, E> {
+                Ok(AnnotationValue::Null)
+            }
+
+            fn visit_some<D>(self, deserializer: D) -> Result<AnnotationValue, D::Error>
+            where
+                D: Deserializer<'de>,
+            {
+                AnnotationValue::deserialize(deserializer)
+            }
+
+            fn visit_bool<E>(self, value: bool) -> Result<AnnotationValue, E> {
+                Ok(AnnotationValue::Bool(value))
+            }
+
+            fn visit_i64<E>(self, value: i64) -> Result<AnnotationValue, E> {
+                Ok(AnnotationValue::Number(value.to_string()))
+            }
+
+            fn visit_u64<E>(self, value: u64) -> Result<AnnotationValue, E> {
+                Ok(AnnotationValue::Number(value.to_string()))
+            }
+
+            fn visit_f64<E>(self, value: f64) -> Result<AnnotationValue, E>
+            where
+                E: serde::de::Error,
+            {
+                if !value.is_finite() {
+                    return Err(E::custom("a number in an annotation must be finite"));
+                }
+                // A float is displayed in full, never with an exponent, which is how a number
+                // is written in an annotation.
+                Ok(AnnotationValue::Number(value.to_string()))
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<AnnotationValue, E> {
+                Ok(AnnotationValue::String(value.to_owned()))
+            }
+
+            fn visit_string<E>(self, value: String) -> Result<AnnotationValue, E> {
+                Ok(AnnotationValue::String(value))
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<AnnotationValue, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                let mut items = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+                while let Some(item) = seq.next_element()? {
+                    items.push(item);
+                }
+                Ok(AnnotationValue::Array(items))
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<AnnotationValue, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut entries = Vec::with_capacity(map.size_hint().unwrap_or(0));
+                while let Some(entry) = map.next_entry::<String, AnnotationValue>()? {
+                    entries.push(entry);
+                }
+                Ok(AnnotationValue::Object(entries))
+            }
+        }
+
+        deserializer.deserialize_any(ValueVisitor)
     }
 }
 
@@ -1164,6 +1256,42 @@ mod tests {
         assert_eq!(
             json,
             r#"[{"width":100},{"formatter":"timeElapsed","textColor":"light"},{"format":"YYYY-MM-DD","datePicker":true},{"missing":null}]"#
+        );
+    }
+
+    #[test]
+    fn test_annotation_value_deserialization() {
+        // The reverse of serialization: the entries of an object stay in order, and a number is
+        // written plainly.
+        let json =
+            r#"{"width":100,"ratio":-2.5,"big":1e3,"tags":["a",true,null],"nested":{"b":1,"a":2}}"#;
+        let value: AnnotationValue = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            value,
+            obj(vec![
+                ("width", AnnotationValue::Number("100".to_string())),
+                ("ratio", AnnotationValue::Number("-2.5".to_string())),
+                ("big", AnnotationValue::Number("1000".to_string())),
+                (
+                    "tags",
+                    AnnotationValue::Array(vec![
+                        AnnotationValue::String("a".to_string()),
+                        AnnotationValue::Bool(true),
+                        AnnotationValue::Null,
+                    ])
+                ),
+                (
+                    "nested",
+                    obj(vec![
+                        ("b", AnnotationValue::Number("1".to_string())),
+                        ("a", AnnotationValue::Number("2".to_string())),
+                    ])
+                ),
+            ])
+        );
+        assert_eq!(
+            serde_json::to_string(&value).unwrap(),
+            r#"{"width":100,"ratio":-2.5,"big":1000,"tags":["a",true,null],"nested":{"b":1,"a":2}}"#
         );
     }
 

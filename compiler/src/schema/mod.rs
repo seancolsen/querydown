@@ -51,7 +51,7 @@ impl Namespace {
     }
 
     /// The namespace of the schema at `path` (relative to this one), matching names exactly.
-    fn schema(&self, path: &[String]) -> Option<&Namespace> {
+    pub(crate) fn schema(&self, path: &[String]) -> Option<&Namespace> {
         path.iter()
             .try_fold(self, |namespace, name| namespace.schemas.get(name))
     }
@@ -107,7 +107,6 @@ impl Schema {
     /// The column of `table` that `name` refers to, matched with the identifier resolution of
     /// `options`. (This is a real column: a computed column that takes its place is something
     /// that only a query knows about.)
-    #[allow(dead_code)] // Until the analysis of code uses it (see `compiler::trace`).
     pub(crate) fn find_column<'t>(
         &self,
         options: &Options,
@@ -122,7 +121,6 @@ impl Schema {
     /// The schema that `path` refers to (its names, outermost first), matching each name with the
     /// identifier resolution of `options`: the names as the database spells them, or `None` if no
     /// table is in such a schema or in one nested within it. An empty path is the current schema.
-    #[allow(dead_code)] // Until the analysis of code uses it (see `compiler::trace`).
     pub(crate) fn find_schema(&self, options: &Options, path: &[String]) -> Option<Vec<String>> {
         let mut namespace = &self.namespace;
         let mut names = Vec::with_capacity(path.len());

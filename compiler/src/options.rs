@@ -34,4 +34,11 @@ impl Options {
             IdentifierResolution::Flexible => map.flex_get(identifier),
         }
     }
+
+    /// Whether `a` and `b` are the same name, under the identifier resolution: whether one would
+    /// be found by the other.
+    pub(crate) fn is_same_name(&self, a: &str, b: &str) -> bool {
+        let lookup = HashMap::from([(a.to_owned(), ())]);
+        self.resolve_identifier(&lookup, b).is_some()
+    }
 }

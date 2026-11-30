@@ -3,7 +3,8 @@
 //! All fallible public entry points — parsing (here) and compilation (in the `querydown` crate,
 //! which re-exports this module's types) — report failures as an [`Error`]. An error always carries
 //! a [`kind`](Error::kind) and a human-readable [`message`](Error::message). Errors caused by a
-//! specific piece of the input — every [`ErrorKind::Syntax`] and [`ErrorKind::Compile`] error —
+//! specific piece of the input — every [`ErrorKind::Syntax`] and [`ErrorKind::Compile`] error, and
+//! an [`ErrorKind::Modification`] error about a particular piece of the code —
 //! also carry a [`span`](Error::span) locating that piece (and, for a query parsed in sections, the
 //! [`section`](Error::section) it is in). They may carry further detail: secondary
 //! [`labels`](Error::labels), the [`expected`](Error::expected) and [`found`](Error::found)
@@ -44,6 +45,15 @@ pub enum ErrorKind {
     /// the source. Code that a consumer assembles itself rather than parsing — such as the base
     /// table passed to `Query::from_parts` — has no location, so errors about it have no span.
     Compile,
+    /// A modification of Querydown code (a code mod, such as renaming a column that the code
+    /// refers to) can't be made: the new name is already taken, say, or the code would mean
+    /// something else afterwards. The code itself is fine: code that doesn't parse or compile is
+    /// reported as an [`ErrorKind::Syntax`] or an [`ErrorKind::Compile`] error instead.
+    ///
+    /// A modification error has a [`span`](Error::span) when a particular piece of the code is at
+    /// fault. The span is within the code as it was before the modification — or within its
+    /// prelude, when the error's [`section`](Error::section) is [`Section::Prelude`].
+    Modification,
 }
 
 impl fmt::Display for ErrorKind {
@@ -52,6 +62,7 @@ impl fmt::Display for ErrorKind {
             ErrorKind::Syntax => "syntax error",
             ErrorKind::Schema => "schema error",
             ErrorKind::Compile => "compile error",
+            ErrorKind::Modification => "modification error",
         })
     }
 }
@@ -205,6 +216,11 @@ impl Error {
     /// Shorthand for `Error::new(ErrorKind::Schema, message)`.
     pub fn schema(message: impl Into<String>) -> Self {
         Self::new(ErrorKind::Schema, message)
+    }
+
+    /// Shorthand for `Error::new(ErrorKind::Modification, message)`.
+    pub fn modification(message: impl Into<String>) -> Self {
+        Self::new(ErrorKind::Modification, message)
     }
 
     pub fn with_span(mut self, span: Span) -> Self {

@@ -24,6 +24,10 @@
 //! # }
 //! ```
 //!
+//! A compiler can also [analyze](Compiler::analyze) code without running it (what it depends on,
+//! and what the columns of its result are), and [modify](Compiler::modify) it: rename what it
+//! refers to, or set its annotations. See the [`analysis`] and [`codemod`] modules.
+//!
 //! The compiler doesn't connect to a database: what you do with the SQL is up to you. The
 //! [Rust guide](https://querydown.org/docs/setup/rust) shows how to read the annotations that a
 //! query carries, handle errors, and offer completions in an editor. The
@@ -34,6 +38,8 @@
 // cold path, so the cost of moving it around is immaterial.
 #![allow(clippy::result_large_err)]
 
+pub mod analysis;
+pub mod codemod;
 mod compiler;
 mod errors;
 mod options;
@@ -43,6 +49,8 @@ mod sql;
 mod tests;
 mod utils;
 
+pub use analysis::{Analysis, AnalysisRequest};
+pub use codemod::{Code, ModOutcome, Modification, Target};
 pub use compiler::{completion, CompileResult, Compiler};
 // The error type is defined in the parser crate so that parsing and compilation share it; see the
 // `error` module documentation for an overview of how errors are reported.

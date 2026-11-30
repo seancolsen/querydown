@@ -1,4 +1,8 @@
 mod aggregated_expressions;
+mod analysis;
+mod codemod_annotations;
+mod codemod_corpus;
+mod codemod_rename;
 mod corpus;
 pub(crate) mod corpus_loader;
 #[cfg(feature = "db-tests")]
