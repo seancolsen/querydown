@@ -17,6 +17,12 @@ fn compile(input: &str) -> Result<String, String> {
     compile_located(input).map_err(|e| e.message)
 }
 
+/// Compiles `input` (which must succeed), with each run of whitespace in the SQL collapsed to a space.
+fn compile_flat(input: &str) -> String {
+    let sql = compile(input).unwrap();
+    sql.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// The byte offset in `input` at which compiling it fails, and the text located there.
 fn error_location(input: &str) -> (usize, &str) {
     let err = compile_located(input).unwrap_err();
@@ -259,4 +265,204 @@ fn function_parameter_may_be_bound_to_a_variable_of_the_same_name() {
     assert!(sql.contains("1 * 2"), "got: {sql}");
     let sql = compile("@@f = @x => @x|g\n@@g = @x => @x + 1\n#issues $id|f").unwrap();
     assert!(sql.contains(r#""issues"."id" + 1"#), "got: {sql}");
+}
+
+// The order of definitions, and what happens when a name is defined more than once. See "Order of
+// definitions" and the sections after it in docs/language.md.
+
+#[test]
+fn definitions_may_refer_to_definitions_after_them() {
+    // A constant, using a constant defined after it.
+    let sql = compile("@b = @a + 1\n@a = 1\n#issues $@b").unwrap();
+    assert!(sql.contains("1 + 1"), "got: {sql}");
+    // A function, calling a function and using a constant that are defined after it.
+    let sql = compile("@@f = @x => @x|g + @k\n@@g = @x => @x * 2\n@k = 5\n#issues $id|f").unwrap();
+    assert!(sql.contains(r#""issues"."id" * 2 + 5"#), "got: {sql}");
+    // A computed column, using a computed column and a constant that are defined after it.
+    let sql = compile("#issues.a = b + @k\n#issues.b = id\n@k = 3\n#issues $a").unwrap();
+    assert!(sql.contains(r#""issues"."id" + 3"#), "got: {sql}");
+    // A custom comparison, using a custom comparison and a computed column defined after it.
+    let sql = compile(
+        "#issues.c:@x = d:@x\n#issues.d:@x = e:@x\n#issues.e = description\n#issues c:foo $id",
+    )
+    .unwrap();
+    assert!(
+        sql.contains(r#"lower("issues"."description""#),
+        "got: {sql}"
+    );
+}
+
+#[test]
+fn the_order_of_definitions_does_not_change_the_sql() {
+    let forwards =
+        "@k = 2\n@@f = @x => @x * @k\n#issues.a = id|f\n#issues.c:@x = a:@x\n#issues c:4";
+    let backwards =
+        "#issues.c:@x = a:@x\n#issues.a = id|f\n@@f = @x => @x * @k\n@k = 2\n#issues c:4";
+    assert_eq!(compile(forwards).unwrap(), compile(backwards).unwrap());
+}
+
+#[test]
+fn the_last_definition_of_a_name_wins() {
+    let sql = compile_flat("@a = 1\n@a = 2\n#issues $@a");
+    assert!(sql.contains("SELECT 2 FROM"), "got: {sql}");
+    let sql = compile("@@f = @x => @x + 1\n@@f = @x => @x + 2\n#issues $id|f").unwrap();
+    assert!(sql.contains(r#""issues"."id" + 2"#), "got: {sql}");
+    let sql = compile("#issues.a = id + 1\n#issues.a = id + 2\n#issues $a").unwrap();
+    assert!(sql.contains(r#""issues"."id" + 2"#), "got: {sql}");
+    let sql = compile("#issues.c:@x = title:@x\n#issues.c:@x = description:@x\n#issues c:foo $id")
+        .unwrap();
+    assert!(
+        sql.contains(r#"lower("issues"."description""#),
+        "got: {sql}"
+    );
+    assert!(!sql.contains(r#"lower("issues"."title""#), "got: {sql}");
+    let sql = compile(
+        "#issues.__querydown_default_text_search:@x = title:@x\n\
+         #issues.__querydown_default_text_search:@x = description:@x\n\
+         #issues foo $id",
+    )
+    .unwrap();
+    assert!(
+        sql.contains(r#"lower("issues"."description""#),
+        "got: {sql}"
+    );
+    assert!(!sql.contains(r#"lower("issues"."title""#), "got: {sql}");
+}
+
+#[test]
+fn a_redefinition_applies_to_the_definitions_before_it() {
+    // `@b` is written between the two definitions of `@a`, but uses the last one, like everything
+    // else in the query.
+    let sql = compile_flat("@a = 1\n@b = @a\n@a = 2\n#issues $@b");
+    assert!(sql.contains("SELECT 2 FROM"), "got: {sql}");
+    let sql =
+        compile("@@f = @x => @x + 1\n#issues.a = id|f\n@@f = @x => @x + 2\n#issues $a").unwrap();
+    assert!(sql.contains(r#""issues"."id" + 2"#), "got: {sql}");
+}
+
+#[test]
+fn a_redefinition_cannot_build_on_the_definition_it_replaces() {
+    let input = "@a = 1\n@a = @a + 1\n#issues $@a";
+    assert_eq!(
+        compile(input).unwrap_err(),
+        "The constant `@a` is defined in terms of itself."
+    );
+    assert_eq!(error_location(input), (12, "@a"));
+    let err = compile("@@f = @x => @x + 1\n@@f = @x => @x|f\n#issues $id|f").unwrap_err();
+    assert_eq!(
+        err,
+        "The function `f` calls itself, but functions can't be recursive."
+    );
+    let err = compile("#issues.a = id\n#issues.a = a + 1\n#issues $a").unwrap_err();
+    assert_eq!(
+        err,
+        "The computed column `a` on the table `issues` is defined in terms of itself."
+    );
+}
+
+#[test]
+fn each_kind_of_definition_has_names_of_its_own() {
+    // A constant and a function.
+    let sql = compile("@f = 1\n@@f = @x => @x + 10\n#issues $@f|f").unwrap();
+    assert!(sql.contains("1 + 10"), "got: {sql}");
+    // Computed columns of different tables.
+    let sql =
+        compile("#issues.size = id\n#projects.size = id + 1\n#issues $size $project.size").unwrap();
+    assert!(sql.contains(r#""issues"."id","#), "got: {sql}");
+    assert!(sql.contains(r#""projects"."id" + 1"#), "got: {sql}");
+    // A computed column and a custom comparison of the same table: the custom comparison on the
+    // left-hand side of a comparison, and the computed column elsewhere.
+    let sql = compile_flat("#issues.a = title\n#issues.a:@x = description:@x\n#issues a:foo $a");
+    assert!(
+        sql.contains(r#"SELECT "issues"."title" FROM"#),
+        "got: {sql}"
+    );
+    assert!(
+        sql.contains(r#"lower("issues"."description""#),
+        "got: {sql}"
+    );
+}
+
+#[test]
+fn real_columns_take_precedence_over_definitions_named_like_them() {
+    let sql = compile("#issues.title = id\n#issues $title").unwrap();
+    assert!(sql.contains(r#""issues"."title""#), "got: {sql}");
+    assert!(!sql.contains(r#""issues"."id""#), "got: {sql}");
+    let sql = compile("#issues.title:@x = description:@x\n#issues title:foo $id").unwrap();
+    assert!(sql.contains(r#"lower("issues"."title""#), "got: {sql}");
+    assert!(!sql.contains("description"), "got: {sql}");
+}
+
+#[test]
+fn parameters_and_locals_hide_constants_of_the_same_name() {
+    let sql = compile("@x = 1\n@@double = @x => @x * 2\n#issues $id|double").unwrap();
+    assert!(sql.contains(r#""issues"."id" * 2"#), "got: {sql}");
+    // Outside the function, `@y` is still the constant.
+    let sql = compile_flat("@y = 1\n@@f = @x =>\n  @y = @x * 2\n  @y\n#issues $id|f $@y");
+    assert!(
+        sql.contains(r#"SELECT "issues"."id" * 2, 1 FROM"#),
+        "got: {sql}"
+    );
+}
+
+#[test]
+fn locals_within_a_function_are_read_in_order() {
+    // A local can reuse an earlier name, and build on the value it replaces.
+    let sql = compile("@@f = @x =>\n  @y = @x + 1\n  @y = @y * 2\n  @y\n#issues $id|f").unwrap();
+    assert!(sql.contains(r#"("issues"."id" + 1) * 2"#), "got: {sql}");
+    let sql = compile("@@f = @x =>\n  @x = @x * 2\n  @x * @x\n#issues $id|f").unwrap();
+    assert!(
+        sql.contains(r#""issues"."id" * 2 * ("issues"."id" * 2)"#),
+        "got: {sql}"
+    );
+    // A local can't see the locals after it.
+    let err = compile("@@f = @x =>\n  @y = @z\n  @z = @x\n  @y\n#issues $id|f").unwrap_err();
+    assert!(err.contains("@z"), "got: {err}");
+}
+
+#[test]
+fn user_defined_table_can_not_use_a_later_one() {
+    let input = "#b = #( #a $id )\n#a = #( #issues $id )\n#b $id";
+    assert_eq!(
+        compile(input).unwrap_err(),
+        "Base table `a` does not exist."
+    );
+    assert_eq!(error_location(input), (8, "#a"));
+}
+
+
+
+#[test]
+fn queries_in_definitions_do_not_see_the_definitions_outside_them() {
+    // A constant from a query.
+    let err = compile("@k = 5\n@c = #( #issues id:@k $id%max )\n#issues $@c").unwrap_err();
+    assert_eq!(err, "Unknown variable `@k`.");
+    let err = compile("@@f = @x => @x\n@c = #( #issues $id|f%max )\n#issues $@c").unwrap_err();
+    assert_eq!(err, "Scalar function `f` does not exist.");
+    let err = compile("#issues.a = id\n@c = #( #issues $a%max )\n#issues $@c").unwrap_err();
+    assert_eq!(err, "Column `a` not found within table `issues`.");
+    let err = compile("#t = #( #issues $id )\n@c = #( #t $%count )\n#issues $@c").unwrap_err();
+    assert_eq!(err, "Base table `t` does not exist.");
+    // A user-defined table.
+    let err = compile("@k = 5\n#t = #( #issues id:@k $id )\n#t $id").unwrap_err();
+    assert_eq!(err, "Unknown variable `@k`.");
+    let err = compile("#issues.a = id\n#t = #( #issues $a )\n#t $a").unwrap_err();
+    assert_eq!(err, "Column `a` not found within table `issues`.");
+}
+
+#[test]
+fn queries_in_definitions_have_definitions_of_their_own() {
+    // The inner `@k` is the one that counts within the `#( )`, and the outer one elsewhere.
+    let sql =
+        compile_flat("@k = 5\n@c = #(\n  @k = 6\n  #issues id:@k $id%max\n)\n#issues id:@k $@c");
+    assert!(sql.contains(r#"WHERE "issues"."id" = 6)"#), "got: {sql}");
+    assert!(sql.ends_with(r#"WHERE "issues"."id" = 5;"#), "got: {sql}");
+}
+
+#[test]
+fn definitions_are_shared_by_every_query_of_a_union_and_stage_of_a_pipeline() {
+    let sql = compile("@k = 7\n#issues $@k -> k +++ #projects $@k -> k").unwrap();
+    assert_eq!(sql.matches("7 AS").count(), 2, "got: {sql}");
+    let sql = compile("@k = 7\n#issues $id ~~~ id:@k $id").unwrap();
+    assert!(sql.contains(r#""pipe0"."id" = 7"#), "got: {sql}");
 }
