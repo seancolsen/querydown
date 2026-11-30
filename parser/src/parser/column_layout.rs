@@ -7,7 +7,7 @@ use crate::tokens::*;
 
 use super::annotation::annotation;
 use super::expr::{expr, path, path_to_one};
-use super::nesting::prefix_leading_path;
+use super::nesting::{prefix_leading_path, Nestable};
 use super::utils::*;
 
 pub fn result_columns<'src>() -> impl Psr<'src, Vec<ResultColumnStatement>> {
@@ -23,21 +23,51 @@ pub fn result_columns<'src>() -> impl Psr<'src, Vec<ResultColumnStatement>> {
 /// nested entry (`$issue.id $issue.title`), so this yields a `Vec`.
 fn result_column_statement<'src>() -> impl Psr<'src, Vec<ResultColumnStatement>> {
     recursive(|statement| {
-        just(COLUMN_SPEC_PREFIX)
-            .then(pad())
-            .ignore_then(
+        with_loc(
+            just(COLUMN_SPEC_PREFIX).then(pad()).ignore_then(
                 choice((
                     // `nested_result_columns` is tried before the other two because a nesting group
                     // and a glob (and a plain spec) can all begin with the same path; they diverge
                     // only at the `.(` that follows the nesting group's head.
-                    nested_result_columns(statement),
-                    column_glob().map(|glob| vec![ResultColumnStatement::Glob(glob)]),
-                    column_spec().map(|spec| vec![ResultColumnStatement::Spec(spec)]),
+                    nested_result_columns(statement).map(Nestable::Group),
+                    column_glob().map(|glob| Nestable::Single(ResultColumnStatement::Glob(glob))),
+                    column_spec().map(|spec| Nestable::Single(ResultColumnStatement::Spec(spec))),
                 ))
                 .labelled(labels::RESULT_COLUMN_BODY),
-            )
-            .labelled(labels::RESULT_COLUMN)
+            ),
+        )
+        .map(locate_statement)
+        .labelled(labels::RESULT_COLUMN)
     })
+}
+
+/// Gives what was parsed after a `$` the location of the whole statement, from the `$`: a spec or a
+/// glob is located there, and each statement of a nesting group (which already has a location of
+/// its own, from its own `$`) records that it is within the group written there.
+fn locate_statement(
+    (body, loc): (Nestable<ResultColumnStatement>, Loc),
+) -> Vec<ResultColumnStatement> {
+    use ResultColumnStatement::{Glob, Spec};
+    match body {
+        Nestable::Single(Spec(spec)) => vec![Spec(ColumnSpec { loc, ..spec })],
+        Nestable::Single(Glob(glob)) => vec![Glob(ColumnGlob {
+            statement_loc: loc,
+            ..glob
+        })],
+        Nestable::Group(statements) => statements
+            .into_iter()
+            .map(|statement| match statement {
+                Spec(spec) => Spec(ColumnSpec {
+                    group_locs: spec.group_locs.within(loc),
+                    ..spec
+                }),
+                Glob(glob) => Glob(ColumnGlob {
+                    group_locs: glob.group_locs.within(loc),
+                    ..glob
+                }),
+            })
+            .collect(),
+    }
 }
 
 /// Parses a result column nesting group, e.g. `$issue.( $id $title )`, desugaring it into the
@@ -99,52 +129,68 @@ fn column_glob<'src>() -> impl Psr<'src, ColumnGlob> {
         .or_not()
         .map(|p| p.unwrap_or_default());
 
-    let specs = column_spec()
-        .padded_by(pad())
-        .repeated()
-        .collect::<Vec<ColumnSpec>>()
-        .delimited_by(
-            just(COLUMN_GLOB_ADJUSTMENT_BRACE_L),
-            just(COLUMN_GLOB_ADJUSTMENT_BRACE_R),
-        )
-        .or_not()
-        .map(|a| a.unwrap_or_default());
+    let specs = with_loc(
+        column_spec()
+            .padded_by(pad())
+            .repeated()
+            .collect::<Vec<ColumnSpec>>()
+            .delimited_by(
+                just(COLUMN_GLOB_ADJUSTMENT_BRACE_L),
+                just(COLUMN_GLOB_ADJUSTMENT_BRACE_R),
+            ),
+    )
+    .or_not()
+    .map(|specs| specs.unwrap_or((Vec::new(), Loc::NONE)));
 
     with_loc(head.then_ignore(mark(TokenKind::Glob, just(COLUMN_GLOB))))
         .then(specs)
-        .map(|((head, loc), specs)| ColumnGlob { head, specs, loc })
+        .map(|((head, loc), (specs, specs_loc))| ColumnGlob {
+            head,
+            specs,
+            loc,
+            // Where the statement begins is known only to `result_column_statement`.
+            statement_loc: Loc::NONE,
+            specs_loc,
+            group_locs: Locs::NONE,
+        })
 }
 
+/// Parses a column spec: an expression, then its optional alias, flags, and annotation. This is the
+/// whole of an adjustment within a glob's parentheses, and what follows the `$` of a result column
+/// statement. It's located at just the text it matches, which is the location an adjustment keeps;
+/// [`result_column_statement`] relocates a statement's spec to begin at its `$`.
 fn column_spec<'src>() -> impl Psr<'src, ColumnSpec> {
-    expr()
-        .then(
-            pad()
-                .then(just(COLUMN_ALIAS_PREFIX))
-                .then(pad())
-                .ignore_then(mark(
-                    TokenKind::Alias,
-                    db_identifier().labelled(labels::ALIAS),
-                ))
-                .or_not(),
-        )
-        .then(
-            pad()
-                .ignore_then(
-                    column_control()
-                        .or_not()
-                        .map(|v| v.unwrap_or(ColumnControl::default())),
-                )
-                .or_not(),
-        )
-        // Annotation must come last in the spec — after the sorting/grouping flags and after the
-        // alias.
-        .then(pad().ignore_then(annotation()).or_not())
-        .map(|(((expr, alias), ctrl), annotation)| ColumnSpec {
+    with_loc(
+        expr()
+            .then(
+                pad()
+                    .then(just(COLUMN_ALIAS_PREFIX))
+                    .then(pad())
+                    .ignore_then(mark(
+                        TokenKind::Alias,
+                        db_identifier().labelled(labels::ALIAS),
+                    ))
+                    .or_not(),
+            )
+            // (Whitespace is only consumed along with the flags or annotation that it precedes, so
+            // that the spec's location ends where the spec does.)
+            .then(pad().ignore_then(column_control()).or_not())
+            // Annotation must come last in the spec — after the sorting/grouping flags and after
+            // the alias.
+            .then(pad().ignore_then(with_loc(annotation())).or_not()),
+    )
+    .map(|((((expr, alias), ctrl), annotation), loc)| {
+        let (annotation, annotation_loc) = annotation.unzip();
+        ColumnSpec {
             expr,
             alias,
             column_control: ctrl.unwrap_or_default(),
             annotation,
-        })
+            annotation_loc: annotation_loc.unwrap_or_default(),
+            loc,
+            group_locs: Locs::NONE,
+        }
+    })
 }
 
 pub(crate) fn column_control<'src>() -> impl Psr<'src, ColumnControl> {
@@ -261,6 +307,9 @@ mod tests {
         assert_eq!(
             column_spec().parse("8").into_result(),
             Ok(ColumnSpec {
+                annotation_loc: Loc::NONE,
+                group_locs: Locs::NONE,
+                loc: Loc::NONE,
                 column_control: ColumnControl::default(),
                 expr: ExprKind::Number("8".to_string()).into(),
                 alias: None,
@@ -270,6 +319,9 @@ mod tests {
         assert_eq!(
             column_spec().parse(r"foo->bar\s1d").into_result(),
             Ok(ColumnSpec {
+                annotation_loc: Loc::NONE,
+                group_locs: Locs::NONE,
+                loc: Loc::NONE,
                 column_control: ColumnControl {
                     sort: Some(SortSpec {
                         ordinal: Some(1),
@@ -296,6 +348,9 @@ mod tests {
                 .parse(r"foo->bar\sd @{width:100}")
                 .into_result(),
             Ok(ColumnSpec {
+                annotation_loc: Loc::NONE,
+                group_locs: Locs::NONE,
+                loc: Loc::NONE,
                 column_control: ColumnControl {
                     sort: Some(SortSpec {
                         ordinal: None,
@@ -418,12 +473,18 @@ mod tests {
         assert_eq!(
             parse_result_columns(r"$a.b.*(c \h)"),
             Ok(vec![ResultColumnStatement::Glob(ColumnGlob {
+                group_locs: Locs::NONE,
+                specs_loc: Loc::NONE,
+                statement_loc: Loc::NONE,
                 loc: Loc::NONE,
                 head: vec![
                     PathPartKind::Column("a".to_string()).into(),
                     PathPartKind::Column("b".to_string()).into(),
                 ],
                 specs: vec![ColumnSpec {
+                    annotation_loc: Loc::NONE,
+                    group_locs: Locs::NONE,
+                    loc: Loc::NONE,
                     column_control: ColumnControl {
                         sort: None,
                         group: None,
@@ -447,6 +508,9 @@ mod tests {
             Ok(vec![
                 ResultColumnStatement::Glob(ColumnGlob::default()),
                 ResultColumnStatement::Glob(ColumnGlob {
+                    group_locs: Locs::NONE,
+                    specs_loc: Loc::NONE,
+                    statement_loc: Loc::NONE,
                     loc: Loc::NONE,
                     head: vec![
                         PathPartKind::Column("a".to_string()).into(),
@@ -454,6 +518,9 @@ mod tests {
                     ],
                     specs: vec![
                         ColumnSpec {
+                            annotation_loc: Loc::NONE,
+                            group_locs: Locs::NONE,
+                            loc: Loc::NONE,
                             column_control: ColumnControl {
                                 sort: None,
                                 group: None,
@@ -468,6 +535,9 @@ mod tests {
                             annotation: None,
                         },
                         ColumnSpec {
+                            annotation_loc: Loc::NONE,
+                            group_locs: Locs::NONE,
+                            loc: Loc::NONE,
                             column_control: ColumnControl {
                                 sort: Some(SortSpec {
                                     ordinal: None,
@@ -488,6 +558,9 @@ mod tests {
                     ]
                 }),
                 ResultColumnStatement::Spec(ColumnSpec {
+                    annotation_loc: Loc::NONE,
+                    group_locs: Locs::NONE,
+                    loc: Loc::NONE,
                     column_control: ColumnControl::default(),
                     expr: ExprKind::Path(vec![PathPartKind::Column("foo".to_string()).into()])
                         .into(),
@@ -495,6 +568,9 @@ mod tests {
                     annotation: None,
                 }),
                 ResultColumnStatement::Spec(ColumnSpec {
+                    annotation_loc: Loc::NONE,
+                    group_locs: Locs::NONE,
+                    loc: Loc::NONE,
                     column_control: ColumnControl {
                         sort: None,
                         group: Some(GroupSpec { ordinal: None }),

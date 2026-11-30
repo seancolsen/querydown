@@ -261,6 +261,7 @@ impl Walker<'_> {
             // The union is performed before the second stage, so it is one of the earlier stages.
             unions: query.unions.clone(),
             annotation: None,
+            annotation_loc: Loc::NONE,
         };
         virtual_table(self.compiler, earlier_stages)
     }
@@ -711,6 +712,7 @@ pub(super) fn base_table_ctx(
                 transformations: vec![],
                 unions: vec![],
                 annotation: None,
+                annotation_loc: Loc::NONE,
             },
         );
     }

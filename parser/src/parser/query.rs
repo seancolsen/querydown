@@ -28,14 +28,18 @@ pub fn query<'src>() -> impl Psr<'src, Query> {
         // the whole query, so `query_body` (which also parses subqueries) doesn't accept one.
         .then(
             pad()
-                .ignore_then(query_annotation())
+                .ignore_then(with_loc(query_annotation()))
                 .then_ignore(pad().then(after_query_annotation()))
                 .or_not(),
         )
         .then_ignore(pad().then(end()))
-        .map(|(query, annotation)| Query {
-            annotation,
-            ..query
+        .map(|(query, annotation)| {
+            let (annotation, annotation_loc) = annotation.unzip();
+            Query {
+                annotation,
+                annotation_loc: annotation_loc.unwrap_or_default(),
+                ..query
+            }
         })
 }
 
@@ -125,6 +129,7 @@ fn query_body<'src>() -> impl Psr<'src, Query> {
                     transformations: std::iter::once(first).chain(later).collect(),
                     unions,
                     annotation: None,
+                    annotation_loc: Loc::NONE,
                 },
             )
     })
@@ -185,25 +190,39 @@ fn definition<'src>(query: impl Psr<'src, Query> + 'src) -> impl Psr<'src, Defin
 /// constant is referenced.
 fn constant<'src>(query: impl Psr<'src, Query> + 'src) -> impl Psr<'src, ConstantDef> {
     let value = choice((subquery(query), expr())).labelled(labels::VALUE);
-    just(CONST_SIGIL)
-        .ignore_then(
-            ident()
-                .map(|s: &str| s.to_string())
-                .labelled(labels::VARIABLE_NAME),
-        )
-        .then_ignore(pad().then(just(DEFINITION_ASSIGN)).then(pad()))
-        .then(value)
-        .map(|(name, expr)| ConstantDef { name, expr })
+    with_loc(
+        just(CONST_SIGIL)
+            .ignore_then(with_loc(
+                ident()
+                    .map(|s: &str| s.to_string())
+                    .labelled(labels::VARIABLE_NAME),
+            ))
+            .then_ignore(pad().then(just(DEFINITION_ASSIGN)).then(pad()))
+            .then(value),
+    )
+    .map(|(((name, name_loc), expr), loc)| ConstantDef {
+        name,
+        name_loc,
+        expr,
+        loc,
+    })
 }
 
 /// Parses one user-defined table definition, e.g. `#project_months = #( #issues ... )`. The
 /// right-hand side is a `#( ... )` subquery whose result becomes a CTE usable as a base table.
 fn table_def<'src>(query: impl Psr<'src, Query> + 'src) -> impl Psr<'src, TableDef> {
-    just(TABLE_SIGIL)
-        .ignore_then(db_identifier())
-        .then_ignore(pad().then(just(DEFINITION_ASSIGN)).then(pad()))
-        .then(table_subquery(query))
-        .map(|(name, query)| TableDef { name, query })
+    with_loc(
+        just(TABLE_SIGIL)
+            .ignore_then(with_loc(db_identifier()))
+            .then_ignore(pad().then(just(DEFINITION_ASSIGN)).then(pad()))
+            .then(table_subquery(query)),
+    )
+    .map(|(((name, name_loc), query), loc)| TableDef {
+        name,
+        name_loc,
+        query,
+        loc,
+    })
 }
 
 /// Parses a `#( query )` subquery into the [`Query`] it wraps.
@@ -256,21 +275,29 @@ fn function<'src>() -> impl Psr<'src, FunctionDef> {
         .separated_by(pad())
         .at_least(1)
         .collect::<Vec<String>>();
-    exactly(FUNCTION_SIGIL)
-        .ignore_then(
-            ident()
-                .map(|s: &str| s.to_string())
-                .labelled(labels::FUNCTION_NAME),
-        )
-        .then_ignore(pad().then(just(DEFINITION_ASSIGN)).then(pad()))
-        .then(params.labelled(labels::FUNCTION_PARAMETER))
-        .then_ignore(
-            pad()
-                .then(exactly(FUNCTION_ARROW).labelled(labels::FUNCTION_ARROW))
-                .then(pad()),
-        )
-        .then(function_body())
-        .map(|((name, params), body)| FunctionDef { name, params, body })
+    with_loc(
+        exactly(FUNCTION_SIGIL)
+            .ignore_then(with_loc(
+                ident()
+                    .map(|s: &str| s.to_string())
+                    .labelled(labels::FUNCTION_NAME),
+            ))
+            .then_ignore(pad().then(just(DEFINITION_ASSIGN)).then(pad()))
+            .then(params.labelled(labels::FUNCTION_PARAMETER))
+            .then_ignore(
+                pad()
+                    .then(exactly(FUNCTION_ARROW).labelled(labels::FUNCTION_ARROW))
+                    .then(pad()),
+            )
+            .then(function_body()),
+    )
+    .map(|((((name, name_loc), params), body), loc)| FunctionDef {
+        name,
+        name_loc,
+        params,
+        body,
+        loc,
+    })
 }
 
 /// Parses a function body: zero or more local assignments followed by the result expression.
@@ -300,41 +327,53 @@ fn assignment<'src>() -> impl Psr<'src, Assignment> {
 /// only permitted before the base table — never within the query itself. The right-hand side is a
 /// single expression which may itself reference earlier computed columns.
 fn computed_column<'src>() -> impl Psr<'src, ComputedColumn> {
-    definition_table()
-        .then_ignore(just(PATH_SEPARATOR))
-        .then(db_identifier())
-        .then_ignore(pad().then(just(DEFINITION_ASSIGN)).then(pad()))
-        .then(expr())
-        .map(|(((table, table_loc), name), expr)| ComputedColumn {
+    with_loc(
+        definition_table()
+            .then_ignore(just(PATH_SEPARATOR))
+            .then(with_loc(db_identifier()))
+            .then_ignore(pad().then(just(DEFINITION_ASSIGN)).then(pad()))
+            .then(expr()),
+    )
+    .map(
+        |((((table, table_loc), (name, name_loc)), expr), loc)| ComputedColumn {
             table,
             table_loc,
             name,
+            name_loc,
             expr,
-        })
+            loc,
+        },
+    )
 }
 
 /// Parses one custom comparison definition, e.g. `#issues.comment:@x = ++#comments{body:@x}`. The
 /// comparison operator (here `:`) sits between the name and the parameter, and the body — in which
 /// the parameter may be referenced — follows the `=`.
 fn custom_comparison<'src>() -> impl Psr<'src, CustomComparisonDef> {
-    definition_table()
-        .then_ignore(just(PATH_SEPARATOR))
-        .then(db_identifier())
-        .then(comparison_operator())
-        .then_ignore(pad())
-        .then(variable_name())
-        .then_ignore(pad().then(just(DEFINITION_ASSIGN)).then(pad()))
-        .then(expr())
-        .map(
-            |(((((table, table_loc), name), operator), param), body)| CustomComparisonDef {
+    with_loc(
+        definition_table()
+            .then_ignore(just(PATH_SEPARATOR))
+            .then(with_loc(db_identifier()))
+            .then(comparison_operator())
+            .then_ignore(pad())
+            .then(variable_name())
+            .then_ignore(pad().then(just(DEFINITION_ASSIGN)).then(pad()))
+            .then(expr()),
+    )
+    .map(
+        |((((((table, table_loc), (name, name_loc)), operator), param), body), loc)| {
+            CustomComparisonDef {
                 table,
                 table_loc,
                 name,
+                name_loc,
                 operator,
                 param,
                 body,
-            },
-        )
+                loc,
+            }
+        },
+    )
 }
 
 fn transformation<'src>() -> impl Psr<'src, Transformation> {
@@ -379,6 +418,7 @@ mod tests {
         assert_eq!(
             query().parse("#foo a:1 b:2 $c").into_result(),
             Ok(Query {
+                annotation_loc: Loc::NONE,
                 base_table_loc: Loc::NONE,
                 definitions: Definitions::default(),
                 base_table: "foo".into(),
@@ -416,6 +456,9 @@ mod tests {
                         ],
                     },
                     result_columns: vec![ResultColumnStatement::Spec(ColumnSpec {
+                        annotation_loc: Loc::NONE,
+                        group_locs: Locs::NONE,
+                        loc: Loc::NONE,
                         alias: None,
                         column_control: ColumnControl {
                             sort: None,
@@ -685,6 +728,8 @@ mod tests {
         assert_eq!(
             result.definitions.constants,
             vec![ConstantDef {
+                loc: Loc::NONE,
+                name_loc: Loc::NONE,
                 name: "user_id".to_string(),
                 expr: ExprKind::Number("1234".to_string()).into(),
             }]
@@ -811,6 +856,9 @@ mod tests {
             ExprKind::HasQuantity(HasQuantity {
                 quantity: Quantity::AtLeastOne,
                 path_parts: vec![PathPartKind::TableWithMany(TableWithMany {
+                    condition_set_loc: Loc::NONE,
+                    linking_column_loc: Loc::NONE,
+                    table_loc: Loc::NONE,
                     table: "comments".into(),
                     condition_set: ConditionSet {
                         conjunction: Conjunction::And,

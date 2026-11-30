@@ -74,24 +74,38 @@ fn table_with_one<'src>() -> impl Psr<'src, TableName> {
 /// Parses a `#table` path part, along with the location of its head: the table name and any linking
 /// column, but not the condition set (see [`PathPart::loc`]).
 fn table_with_many<'src>(expr: impl Psr<'src, Expr>) -> impl Psr<'src, (TableWithMany, Loc)> {
-    let column = mark(TokenKind::Column, db_identifier()).delimited_by(
+    /// The table and the linking column, each with its location, and the location of both; then
+    /// the condition set and its location.
+    type Parts = (
+        (((TableName, Loc), Option<(String, Loc)>), Loc),
+        Option<(ConditionSet, Loc)>,
+    );
+    // (A `fn` item rather than a closure, for the reason given in `utils`.)
+    fn assemble((((table, column), loc), condition_set): Parts) -> (TableWithMany, Loc) {
+        let (table, table_loc) = table;
+        let (linking_column, linking_column_loc) = column.unzip();
+        let (condition_set, condition_set_loc) = condition_set.unzip();
+        let table = TableWithMany {
+            table,
+            table_loc,
+            condition_set: condition_set.unwrap_or_default(),
+            condition_set_loc: condition_set_loc.unwrap_or_default(),
+            linking_column,
+            linking_column_loc: linking_column_loc.unwrap_or_default(),
+        };
+        (table, loc)
+    }
+    let column = with_loc(mark(TokenKind::Column, db_identifier())).delimited_by(
         just(TABLE_WITH_MANY_COLUMN_BRACE_L).then(pad()),
         pad().then(just(TABLE_WITH_MANY_COLUMN_BRACE_R)),
     );
-    let table = mark(
+    let table = with_loc(mark(
         TokenKind::Table,
         just(TABLE_SIGIL).ignore_then(table_name()),
-    );
+    ));
     with_loc(table.then(column.or_not()))
-        .then(condition_set(expr).or_not())
-        .map(|(((table, column), loc), cs)| {
-            let table = TableWithMany {
-                table,
-                condition_set: cs.unwrap_or_default(),
-                linking_column: column,
-            };
-            (table, loc)
-        })
+        .then(with_loc(condition_set(expr)).or_not())
+        .map(assemble)
 }
 
 #[cfg(test)]
@@ -128,6 +142,9 @@ mod tests {
         assert_eq!(
             p("#foo"),
             Ok(vec![PathPartKind::TableWithMany(TableWithMany {
+                condition_set_loc: Loc::NONE,
+                linking_column_loc: Loc::NONE,
+                table_loc: Loc::NONE,
                 table: "foo".into(),
                 linking_column: None,
                 condition_set: ConditionSet::default(),
@@ -137,6 +154,9 @@ mod tests {
         assert_eq!(
             p("#foo(bar)"),
             Ok(vec![PathPartKind::TableWithMany(TableWithMany {
+                condition_set_loc: Loc::NONE,
+                linking_column_loc: Loc::NONE,
+                table_loc: Loc::NONE,
                 table: "foo".into(),
                 linking_column: Some("bar".to_string()),
                 condition_set: ConditionSet::default(),
@@ -156,12 +176,18 @@ mod tests {
                 PathPartKind::Column("foo".to_string()).into(),
                 PathPartKind::Column("bar".to_string()).into(),
                 PathPartKind::TableWithMany(TableWithMany {
+                    condition_set_loc: Loc::NONE,
+                    linking_column_loc: Loc::NONE,
+                    table_loc: Loc::NONE,
                     table: "baz".into(),
                     linking_column: Some("a".to_string()),
                     condition_set: ConditionSet::default(),
                 })
                 .into(),
                 PathPartKind::TableWithMany(TableWithMany {
+                    condition_set_loc: Loc::NONE,
+                    linking_column_loc: Loc::NONE,
+                    table_loc: Loc::NONE,
                     table: "bat".into(),
                     linking_column: None,
                     condition_set: ConditionSet::default(),
@@ -177,6 +203,9 @@ mod tests {
             p("#/sales/orders(customer).>>/crm/`old notes`/profiles.name"),
             Ok(vec![
                 PathPartKind::TableWithMany(TableWithMany {
+                    condition_set_loc: Loc::NONE,
+                    linking_column_loc: Loc::NONE,
+                    table_loc: Loc::NONE,
                     table: TableName::in_schema(vec!["sales".to_string()], "orders"),
                     linking_column: Some("customer".to_string()),
                     condition_set: ConditionSet::default(),

@@ -123,13 +123,17 @@ impl Span {
 
 /// One section of a query that is parsed in sections, by
 /// [`parse_definitions`](crate::parse_definitions), [`parse_conditions`](crate::parse_conditions),
-/// [`parse_sorting`](crate::parse_sorting), or [`parse_display`](crate::parse_display).
+/// [`parse_sorting`](crate::parse_sorting), or [`parse_display`](crate::parse_display) — or the
+/// prelude that comes before it, parsed by [`parse_prelude`](crate::parse_prelude).
 ///
 /// Each section is parsed from its own text, so a location within one is only meaningful together
 /// with the section it refers to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Section {
+    /// A prelude: definitions kept apart from the code they're used by (typically shared by many
+    /// queries), which come before the code's own definitions.
+    Prelude,
     Definitions,
     Conditions,
     Sorting,

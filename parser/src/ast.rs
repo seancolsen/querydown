@@ -1,4 +1,5 @@
 use std::fmt;
+use std::ops::Deref;
 
 use serde::ser::{SerializeMap, SerializeSeq};
 use serde::{Serialize, Serializer};
@@ -123,6 +124,60 @@ impl fmt::Debug for Loc {
             write!(f, " in {section:?}")?;
         }
         f.write_str(")")
+    }
+}
+
+/// A list of locations that a node keeps besides its own, for what was written in the source but
+/// has no node of its own in the syntax tree.
+///
+/// Mostly, these are the nesting groups that a node was written within, outermost first: e.g. for
+/// the `$name` of `$project.( $owner.( $name ) )`, the location of the whole `$project.( … )`
+/// statement and then that of `$owner.( … )`. The parser turns a nesting group into the flat
+/// statements it stands for (`$project.owner.name`), so this is all that remains of the group.
+///
+/// The list is empty for a node that wasn't parsed from source.
+///
+/// Like a [`Loc`], it is metadata rather than part of the tree's meaning, so **all `Locs` compare
+/// equal**: a statement written in a group equals the same statement written out flat.
+#[derive(Clone, Default)]
+pub struct Locs(Vec<Loc>);
+
+impl Locs {
+    /// No locations.
+    pub const NONE: Locs = Locs(Vec::new());
+
+    /// The locations of a node's enclosing groups when it's within one more, written at `outer`
+    /// around those it's already in.
+    pub fn within(mut self, outer: Loc) -> Self {
+        self.0.insert(0, outer);
+        self
+    }
+}
+
+impl From<Vec<Loc>> for Locs {
+    fn from(locs: Vec<Loc>) -> Self {
+        Locs(locs)
+    }
+}
+
+impl Deref for Locs {
+    type Target = [Loc];
+
+    fn deref(&self) -> &[Loc] {
+        &self.0
+    }
+}
+
+impl PartialEq for Locs {
+    /// Always true; see the [type documentation](Locs).
+    fn eq(&self, _: &Locs) -> bool {
+        true
+    }
+}
+
+impl fmt::Debug for Locs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.0.iter()).finish()
     }
 }
 
@@ -282,6 +337,9 @@ pub struct Query {
     /// a column annotation, it is passed through to the compiler output uninterpreted. Only a whole
     /// query has one: a subquery (`#( ... )`) never does.
     pub annotation: Option<AnnotationValue>,
+    /// Where the query-level annotation was written: the whole of it, from its `\\\` through its
+    /// closing `}`. [`Loc::NONE`] when there is none.
+    pub annotation_loc: Loc,
 }
 
 impl Query {
@@ -318,6 +376,7 @@ impl Query {
             }],
             unions: vec![],
             annotation: None,
+            annotation_loc: Loc::NONE,
         }
     }
 }
@@ -352,7 +411,11 @@ pub struct Definitions {
 #[derive(Debug, Clone, PartialEq)]
 pub struct TableDef {
     pub name: String,
+    /// Where the name was written, without its `#` (but with its backticks, when it's quoted).
+    pub name_loc: Loc,
     pub query: Query,
+    /// Where the whole definition was written, from its `#` through the `)` that closes its query.
+    pub loc: Loc,
 }
 
 /// A computed column definition, written as `#table.name = expr` before the query's base table.
@@ -362,7 +425,11 @@ pub struct ComputedColumn {
     /// Where the table was named (the `#table` before the `.`).
     pub table_loc: Loc,
     pub name: String,
+    /// Where the name was written (with its backticks, when it's quoted).
+    pub name_loc: Loc,
     pub expr: Expr,
+    /// Where the whole definition was written, from its `#` through the end of its expression.
+    pub loc: Loc,
 }
 
 /// A user-defined constant definition, written as `@name = expr` before the query's base table. The
@@ -371,7 +438,11 @@ pub struct ComputedColumn {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ConstantDef {
     pub name: String,
+    /// Where the name was written, without its `@`.
+    pub name_loc: Loc,
     pub expr: Expr,
+    /// Where the whole definition was written, from its `@` through the end of its value.
+    pub loc: Loc,
 }
 
 /// A user-defined function definition, written as `@@name = @param1 @param2 => body` before the
@@ -380,9 +451,13 @@ pub struct ConstantDef {
 #[derive(Debug, Clone, PartialEq)]
 pub struct FunctionDef {
     pub name: String,
+    /// Where the name was written, without its `@@`.
+    pub name_loc: Loc,
     /// Parameter names, without the `@` sigil, in order.
     pub params: Vec<String>,
     pub body: FunctionBody,
+    /// Where the whole definition was written, from its `@@` through the end of its body.
+    pub loc: Loc,
 }
 
 /// The body of a [`FunctionDef`]: zero or more local assignments followed by a single result
@@ -411,12 +486,16 @@ pub struct CustomComparisonDef {
     /// Where the table was named (the `#table` before the `.`).
     pub table_loc: Loc,
     pub name: String,
+    /// Where the name was written (with its backticks, when it's quoted).
+    pub name_loc: Loc,
     /// The operator used in the definition (between the name and the parameter). Whether a call may
     /// use a different operator depends on this and on the operators used within `body`.
     pub operator: Operator,
     /// The parameter name, without the `@` sigil.
     pub param: String,
     pub body: Expr,
+    /// Where the whole definition was written, from its `#` through the end of its body.
+    pub loc: Loc,
 }
 
 /// A query written after a `+++`, whose result is combined with those of the queries before it in a
@@ -444,6 +523,15 @@ pub struct SortExpr {
     pub expr: Expr,
     pub direction: SortDirection,
     pub nulls_sort: NullsSort,
+    /// Where the whole entry was written, including its flags: from its `\\` prefix for a standalone
+    /// sorting expression (`\\created_at \d`), or from its expression for an entry of a window
+    /// definition (the `date\sd` of `%%(account\p date\sd)`).
+    pub loc: Loc,
+    /// For a sorting expression written within a scoped sorting group, like the `\\name` of
+    /// `\\project.( \\name \\id )`: where each enclosing group was written (the whole of it, from
+    /// its `\\` through its `)`), outermost first. The group itself is desugared away, into
+    /// `\\project.name \\project.id`.
+    pub group_locs: Locs,
 }
 
 /// An expression, together with where it was written.
@@ -580,6 +668,11 @@ pub struct WindowFn {
     /// The `PARTITION BY` expressions, taken from the window definition's `\p`-flagged entries (and
     /// any entries with no flag).
     pub partition_by: Vec<Expr>,
+    /// Where each of the [`partition_by`](Self::partition_by) entries was written, including its
+    /// flags (the `account\p` of `%%(account\p date\s)`, where the expression's own location is
+    /// just `account`). It has a location for each entry, in the same order, or is empty for a
+    /// window that wasn't parsed from source.
+    pub partition_by_locs: Locs,
     /// The `ORDER BY` entries, taken from the window definition's `\s`-flagged entries.
     pub order_by: Vec<SortExpr>,
 }
@@ -743,8 +836,17 @@ pub enum PathPartKind {
 #[derive(Debug, Clone, PartialEq)]
 pub struct TableWithMany {
     pub table: TableName,
+    /// Where the table was named: its `#` and its name, with any schema (`#/sales/orders`), but
+    /// without the linking column.
+    pub table_loc: Loc,
     pub condition_set: ConditionSet,
+    /// Where the condition set was written, from its opening `{` or `[` through its closing one.
+    /// [`Loc::NONE`] when there is none.
+    pub condition_set_loc: Loc,
     pub linking_column: Option<String>,
+    /// Where the linking column was named: just the name within the parentheses (with its
+    /// backticks, when it's quoted). [`Loc::NONE`] when there is none.
+    pub linking_column_loc: Loc,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -957,6 +1059,18 @@ pub struct ColumnSpec {
     /// Optional column-level annotation, written last in the spec as `@{ ... }`. When present, this
     /// is always a [`AnnotationValue::Object`].
     pub annotation: Option<AnnotationValue>,
+    /// Where the annotation was written: the whole of it, from its `@` through its closing `}`.
+    /// [`Loc::NONE`] when there is none.
+    pub annotation_loc: Loc,
+    /// Where the whole spec was written, through its alias, flags, and annotation. For a result
+    /// column statement (`$title -> name \s`), this begins at its `$` — also when the statement is
+    /// written within a nesting group. For an adjustment within a glob's parentheses (the `id \h`
+    /// of `$*(id \h)`), it's just the adjustment.
+    pub loc: Loc,
+    /// For a statement written within a nesting group, like the `$name` of `$author.( $name )`:
+    /// where each enclosing group was written (the whole of it, from its `$` through its `)`),
+    /// outermost first. The group itself is desugared away, into `$author.name`.
+    pub group_locs: Locs,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -1004,6 +1118,14 @@ pub struct ColumnGlob {
     /// Where the glob was written, from its head through the `*` (excluding the specs that may
     /// follow, which have locations of their own).
     pub loc: Loc,
+    /// Where the whole statement was written, from its `$` through the `)` that closes its specs
+    /// (or through the `*`, when it has none).
+    pub statement_loc: Loc,
+    /// Where the specs were written, from their opening `(` through their closing `)`.
+    /// [`Loc::NONE`] when there are none.
+    pub specs_loc: Loc,
+    /// As for a [`ColumnSpec`]: where each enclosing nesting group was written, outermost first.
+    pub group_locs: Locs,
 }
 
 #[cfg(test)]

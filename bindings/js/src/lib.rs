@@ -372,6 +372,7 @@ const ERROR_NAME: &str = "QuerydownError";
 /// The `QuerydownSection` naming a section of a sectioned query.
 fn section_id(section: Section) -> &'static str {
     match section {
+        Section::Prelude => "prelude",
         Section::Definitions => "definitions",
         Section::Conditions => "conditions",
         Section::Sorting => "sorting",
@@ -382,6 +383,7 @@ fn section_id(section: Section) -> &'static str {
 /// How a section is named at the start of an error message.
 fn section_title(section: Section) -> &'static str {
     match section {
+        Section::Prelude => "Prelude",
         Section::Definitions => "Definitions",
         Section::Conditions => "Conditions",
         Section::Sorting => "Sort",
@@ -401,6 +403,8 @@ struct SectionSources<'a> {
 impl SectionSources<'_> {
     fn get(&self, section: Section) -> &str {
         match section {
+            // A sectioned query has no prelude, so nothing in it is located there.
+            Section::Prelude => "",
             Section::Definitions => self.definitions,
             Section::Conditions => self.conditions,
             Section::Sorting => self.sorting,

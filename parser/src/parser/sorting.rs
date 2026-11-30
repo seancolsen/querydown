@@ -6,7 +6,7 @@ use crate::labels;
 use crate::tokens::*;
 
 use super::expr::{expr, path};
-use super::nesting::prefix_leading_path;
+use super::nesting::{prefix_leading_path, Nestable};
 use super::utils::*;
 
 /// Parses a sequence of standalone sorting expressions, each prefixed with `\\`. These sit between
@@ -25,20 +25,37 @@ pub fn sorting<'src>() -> impl Psr<'src, Vec<SortExpr>> {
 /// entry (`\\issue.id \\issue.title`), so this yields a `Vec`.
 fn sort_statement<'src>() -> impl Psr<'src, Vec<SortExpr>> {
     recursive(|statement| {
-        just(SORT_EXPR_PREFIX)
-            .then(pad())
-            .ignore_then(
+        with_loc(
+            just(SORT_EXPR_PREFIX).then(pad()).ignore_then(
                 choice((
                     // `nested_sort_exprs` is tried before `sort_expr_tail` because both begin with
                     // the same path; they diverge only at the `.(` that follows the nesting group's
                     // head.
-                    nested_sort_exprs(statement),
-                    sort_expr_tail().map(|sort_expr| vec![sort_expr]),
+                    nested_sort_exprs(statement).map(Nestable::Group),
+                    sort_expr_tail().map(Nestable::Single),
                 ))
                 .labelled(labels::VALUE),
-            )
-            .labelled(labels::SORT_EXPR)
+            ),
+        )
+        .map(locate_statement)
+        .labelled(labels::SORT_EXPR)
     })
+}
+
+/// Gives what was parsed after a `\\` the location of the whole statement, from the `\\`: a sort
+/// expression is located there, and each entry of a nesting group (which already has a location of
+/// its own, from its own `\\`) records that it is within the group written there.
+fn locate_statement((body, loc): (Nestable<SortExpr>, Loc)) -> Vec<SortExpr> {
+    match body {
+        Nestable::Single(sort_expr) => vec![SortExpr { loc, ..sort_expr }],
+        Nestable::Group(sort_exprs) => sort_exprs
+            .into_iter()
+            .map(|sort_expr| SortExpr {
+                group_locs: sort_expr.group_locs.within(loc),
+                ..sort_expr
+            })
+            .collect(),
+    }
 }
 
 /// Parses a sorting nesting group, e.g. `\\issue.( \\id \\title )`, desugaring it into the
@@ -95,6 +112,9 @@ fn sort_expr_tail<'src>() -> impl Psr<'src, SortExpr> {
                 expr,
                 direction,
                 nulls_sort,
+                // Where the statement begins is known only to `sort_statement`.
+                loc: Loc::NONE,
+                group_locs: Locs::NONE,
             }
         })
 }
@@ -172,6 +192,8 @@ mod tests {
         assert_eq!(
             sorting().parse(r"\\created_at").into_result(),
             Ok(vec![SortExpr {
+                group_locs: Locs::NONE,
+                loc: Loc::NONE,
                 expr: col("created_at"),
                 direction: SortDirection::Asc,
                 nulls_sort: NullsSort::Last,
@@ -184,6 +206,8 @@ mod tests {
         assert_eq!(
             sorting().parse(r"\\created_at \d").into_result(),
             Ok(vec![SortExpr {
+                group_locs: Locs::NONE,
+                loc: Loc::NONE,
                 expr: col("created_at"),
                 direction: SortDirection::Desc,
                 nulls_sort: NullsSort::Last,
@@ -196,6 +220,8 @@ mod tests {
         assert_eq!(
             sorting().parse(r"\\created_at \dn").into_result(),
             Ok(vec![SortExpr {
+                group_locs: Locs::NONE,
+                loc: Loc::NONE,
                 expr: col("created_at"),
                 direction: SortDirection::Desc,
                 nulls_sort: NullsSort::First,
@@ -208,6 +234,8 @@ mod tests {
         assert_eq!(
             sorting().parse(r"\\ created_at \d").into_result(),
             Ok(vec![SortExpr {
+                group_locs: Locs::NONE,
+                loc: Loc::NONE,
                 expr: col("created_at"),
                 direction: SortDirection::Desc,
                 nulls_sort: NullsSort::Last,
@@ -221,11 +249,15 @@ mod tests {
             sorting().parse(r"\\a \d \\b").into_result(),
             Ok(vec![
                 SortExpr {
+                    group_locs: Locs::NONE,
+                    loc: Loc::NONE,
                     expr: col("a"),
                     direction: SortDirection::Desc,
                     nulls_sort: NullsSort::Last,
                 },
                 SortExpr {
+                    group_locs: Locs::NONE,
+                    loc: Loc::NONE,
                     expr: col("b"),
                     direction: SortDirection::Asc,
                     nulls_sort: NullsSort::Last,

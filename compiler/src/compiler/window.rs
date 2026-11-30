@@ -107,6 +107,7 @@ fn convert_window_parts(window: WindowFn, scope: &mut Scope) -> Result<SqlExpr, 
         function_loc,
         args,
         partition_by,
+        partition_by_locs: _,
         order_by,
     } = window;
 

@@ -42,6 +42,17 @@ pub fn parse_definitions(input: &str) -> Result<ast::Definitions, Error> {
     run(definitions(), input, Some(Section::Definitions))
 }
 
+/// Parses a prelude: definitions that are kept apart from the code that uses them (typically
+/// because many queries share them), and come before that code's own definitions.
+///
+/// This is exactly [`parse_definitions`], except that the locations in the resulting syntax tree,
+/// and in any error, name [`Section::Prelude`]. That tells them apart from the locations of the
+/// code that the prelude's definitions are put together with, which are relative to a different
+/// text.
+pub fn parse_prelude(input: &str) -> Result<ast::Definitions, Error> {
+    run(definitions(), input, Some(Section::Prelude))
+}
+
 /// Parses just the filtering section of a query in isolation: a whitespace-separated sequence of
 /// boolean expressions, combined with `AND`, into an [`ast::ConditionSet`].
 ///
@@ -125,6 +136,8 @@ fn record_marks(input: &str, grammar: highlight::Grammar) -> Vec<highlight::Toke
 mod tests {
     use super::ast::*;
     use super::*;
+
+    mod locations;
 
     #[test]
     fn test_parse_table_name() {

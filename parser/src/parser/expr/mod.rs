@@ -494,6 +494,9 @@ mod tests {
             Ok(ExprKind::HasQuantity(HasQuantity {
                 quantity: Quantity::AtLeastOne,
                 path_parts: vec![PathPartKind::TableWithMany(TableWithMany {
+                    condition_set_loc: Loc::NONE,
+                    linking_column_loc: Loc::NONE,
+                    table_loc: Loc::NONE,
                     table: "foo".into(),
                     condition_set: ConditionSet::default(),
                     linking_column: None
@@ -507,6 +510,9 @@ mod tests {
             Ok(ExprKind::HasQuantity(HasQuantity {
                 quantity: Quantity::AtLeastOne,
                 path_parts: vec![PathPartKind::TableWithMany(TableWithMany {
+                    condition_set_loc: Loc::NONE,
+                    linking_column_loc: Loc::NONE,
+                    table_loc: Loc::NONE,
                     table: "foo".into(),
                     condition_set: ConditionSet {
                         conjunction: Conjunction::And,

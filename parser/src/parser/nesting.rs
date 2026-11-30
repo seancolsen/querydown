@@ -6,6 +6,15 @@
 
 use crate::ast::*;
 
+/// What a statement that may be a `.( )` nesting group holds, after its prefix (`$` or `\\`).
+pub(crate) enum Nestable<T> {
+    /// A statement that stands alone, e.g. the `title` of `$title`.
+    Single(T),
+    /// A nesting group, e.g. the `issue.( $id $title )` of `$issue.( $id $title )`, already
+    /// desugared into the flat entries that it stands for.
+    Group(Vec<T>),
+}
+
 /// Prepends `head` to the leading column reference of `expr` — the position the head would occupy
 /// had it been written inline, so that e.g. `$title|upper` nested under `issue` becomes
 /// `$issue.title|upper`. The leading reference is found by looking through a `!` prefix, a

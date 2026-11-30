@@ -1,7 +1,7 @@
 //! The lexical side of completion: the word being typed, what introduces it, and whether the cursor
 //! is somewhere completion doesn't apply.
 
-use querydown_parser::ast::{PathPart, PathPartKind, TableName, TableWithMany};
+use querydown_parser::ast::{Loc, PathPart, PathPartKind, TableName, TableWithMany};
 use querydown_parser::highlight::{self, Token, TokenKind};
 use querydown_parser::parse_table_name;
 
@@ -293,8 +293,11 @@ pub(super) fn path_before(source: &str, word_start: usize, tokens: &[Token]) -> 
         let kind = match text.strip_prefix('#') {
             Some(table) => PathPartKind::TableWithMany(TableWithMany {
                 table: parse_table_name(table).unwrap_or_else(|_| TableName::new(unquote(table))),
+                table_loc: Loc::NONE,
                 condition_set: Default::default(),
+                condition_set_loc: Loc::NONE,
                 linking_column: None,
+                linking_column_loc: Loc::NONE,
             }),
             None if text.starts_with(|c: char| is_word_char(c) || c == '`') => {
                 PathPartKind::Column(unquote(text))
